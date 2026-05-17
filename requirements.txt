@@ -1,0 +1,14 @@
+# Core GUI framework
+PySide6>=6.11.0
+
+# Safe file deletion (Recycle Bin support)
+send2trash>=1.8.2
+
+# Font Awesome icons for Qt
+qtawesome>=1.3.1
+
+# Image loading and manipulation (required for perceptual hashing)
+Pillow>=10.4.0
+
+# Perceptual hashing algorithms (aHash, dHash, pHash)
+ImageHash>=4.3.1

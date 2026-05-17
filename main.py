@@ -1,0 +1,1293 @@
+import os
+os.environ["QT_API"] = "pyside6"
+import sys
+import json
+import csv
+import qtawesome as qta
+from PySide6.QtWidgets import (QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout,
+                               QPushButton, QLabel, QStackedWidget, QFileDialog, QMessageBox,
+                               QScrollArea, QFrame, QSizePolicy, QSpacerItem, QProgressBar, QComboBox)
+from PySide6.QtCore import Qt, QThread, Signal
+from PySide6.QtGui import QFont, QIcon, QPixmap
+
+from engine import DuplicateEngine
+from utils import safe_delete, format_size, setup_logging
+
+STYLE_SHEET = """
+QMainWindow {
+    background-color: #1e1e1e;
+}
+QWidget {
+    color: #ffffff;
+    font-family: 'Segoe UI', Arial, sans-serif;
+}
+QPushButton {
+    background-color: #333333;
+    border: 1px solid #555555;
+    border-radius: 5px;
+    padding: 8px 15px;
+}
+QPushButton:hover {
+    background-color: #444444;
+}
+QPushButton:pressed {
+    background-color: #222222;
+}
+QPushButton:disabled {
+    background-color: #2a2a2a;
+    color: #777777;
+    border: 1px solid #333333;
+}
+QPushButton#PrimaryButton {
+    background-color: #007acc;
+    border: none;
+    font-weight: bold;
+}
+QPushButton#PrimaryButton:hover {
+    background-color: #005999;
+}
+QPushButton#DangerButton {
+    background-color: #cc3333;
+    border: none;
+    color: white;
+}
+QPushButton#DangerButton:hover {
+    background-color: #992222;
+}
+QPushButton#SidebarButton {
+    background-color: transparent;
+    border: none;
+    text-align: left;
+    padding: 10px 20px;
+    font-size: 14px;
+}
+QPushButton#SidebarButton:hover {
+    background-color: #333333;
+}
+QPushButton#SidebarButton:checked {
+    background-color: #007acc;
+    font-weight: bold;
+}
+QFrame#Sidebar {
+    background-color: #252526;
+    border-right: 1px solid #333333;
+}
+QFrame#Card {
+    background-color: #2d2d30;
+    border-radius: 8px;
+    border: 1px solid #3f3f46;
+}
+QFrame#CardHeader {
+    background-color: #3e3e42;
+    border-top-left-radius: 8px;
+    border-top-right-radius: 8px;
+}
+QScrollArea {
+    border: none;
+    background-color: transparent;
+}
+QScrollArea > QWidget > QWidget {
+    background-color: transparent;
+}
+QLabel#Title {
+    font-size: 24px;
+    font-weight: bold;
+}
+QLabel#Subtitle {
+    font-size: 14px;
+    color: #cccccc;
+}
+QFrame#ProgressFrame {
+    background-color: #252526;
+    border-top: 1px solid #333333;
+}
+QProgressBar {
+    border: 1px solid #555;
+    border-radius: 4px;
+    background-color: #333;
+    text-align: center;
+    color: white;
+}
+QProgressBar::chunk {
+    background-color: #2ecc71;
+    border-radius: 3px;
+}
+"""
+
+class SweepAnimation:
+    def __init__(self, parent_widget, interval=15, step=2, max_angle=25, autostart=True):
+        self.parent_widget = parent_widget
+        self.interval = interval
+        self.step = step
+        self.max_angle = max_angle
+        self.autostart = autostart
+        self.info = {}
+
+    def _update(self):
+        if self.parent_widget in self.info:
+            timer, angle, current_step = self.info[self.parent_widget]
+
+            angle += current_step
+            if angle >= self.max_angle:
+                current_step = -abs(self.step)
+            elif angle <= -self.max_angle:
+                current_step = abs(self.step)
+
+            self.info[self.parent_widget] = (timer, angle, current_step)
+            self.parent_widget.update()
+
+    def setup(self, icon_painter, painter, rect):
+        from PySide6.QtCore import QTimer
+        if self.parent_widget not in self.info:
+            timer = QTimer(self.parent_widget)
+            timer.timeout.connect(self._update)
+            self.info[self.parent_widget] = (timer, 0, self.step)
+            if self.autostart:
+                timer.start(self.interval)
+        else:
+            timer, angle, current_step = self.info[self.parent_widget]
+            x_center = rect.x() + rect.width() * 0.5
+            y_center = rect.y() + rect.height() * 0.5
+            painter.translate(x_center, y_center)
+            painter.rotate(angle)
+            painter.translate(-x_center, -y_center)
+            
+    def start(self):
+        if self.parent_widget in self.info:
+            timer = self.info[self.parent_widget][0]
+            timer.start(self.interval)
+
+    def stop(self):
+        if self.parent_widget in self.info:
+            timer = self.info[self.parent_widget][0]
+            timer.stop()
+
+class HoverImageLabel(QLabel):
+    def __init__(self, path, original_size=50, zoom_size=300, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.image_path = path
+        self.zoom_size = zoom_size
+        self.popup = None
+        self.has_image = False
+        
+        ext = os.path.splitext(path)[1].lower()
+        if ext in ['.png', '.jpg', '.jpeg', '.bmp', '.gif', '.webp']:
+            self.has_image = True
+
+    def enterEvent(self, event):
+        super().enterEvent(event)
+        if self.has_image:
+            pixmap = QPixmap(self.image_path)
+            if not pixmap.isNull():
+                self.popup = QWidget()
+                self.popup.setWindowFlags(Qt.ToolTip | Qt.FramelessWindowHint)
+                self.popup.setStyleSheet("background-color: #2a2a2a; border: 2px solid #555; border-radius: 5px;")
+                layout = QVBoxLayout(self.popup)
+                layout.setContentsMargins(5, 5, 5, 5)
+                lbl = QLabel()
+                scaled_pixmap = pixmap.scaled(self.zoom_size, self.zoom_size, Qt.KeepAspectRatio, Qt.SmoothTransformation)
+                lbl.setPixmap(scaled_pixmap)
+                layout.addWidget(lbl)
+                
+                from PySide6.QtGui import QCursor
+                pos = QCursor.pos()
+                self.popup.move(pos.x() + 15, pos.y() + 15)
+                self.popup.show()
+
+    def leaveEvent(self, event):
+        super().leaveEvent(event)
+        if self.popup:
+            self.popup.close()
+            self.popup.deleteLater()
+            self.popup = None
+
+class WorkerThread(QThread):
+    finished_signal = Signal(object)
+    progress_signal = Signal(int, int, str)
+    
+    def __init__(self, target, *args, **kwargs):
+        super().__init__()
+        self.target = target
+        self.args = args
+        self.kwargs = kwargs
+        
+    def run(self):
+        result = self.target(*self.args, **self.kwargs)
+        self.finished_signal.emit(result)
+
+class DuplicateManagerApp(QMainWindow):
+    def __init__(self):
+        super().__init__()
+        
+        self.setWindowTitle("Smart File & Photo Cleaner")
+        self.resize(1200, 800)
+        self.setStyleSheet(STYLE_SHEET)
+        
+        setup_logging()
+        self.engine = DuplicateEngine()
+        
+        self.source_path = ""
+        self.dest_paths = []
+        self.deep_clean_paths = []
+        self.empty_clean_path = ""
+        self.last_dir = ""
+        self.quarantine_dir = ""
+        
+        self.sync_results_data = []
+        self.deep_results_data = []
+        
+        self.load_config()
+        self.setup_ui()
+        self.apply_config()
+        
+    def load_config(self):
+        self.config_path = "config.json"
+        self.config = {
+            "source_path": "",
+            "dest_paths": [],
+            "deep_clean_paths": [],
+            "empty_clean_path": "",
+            "last_dir": "",
+            "quarantine_dir": "",
+            "scan_mode_index": 0,
+            "file_type_index": 0,
+            "cleanup_action_index": 0
+        }
+        if os.path.exists(self.config_path):
+            try:
+                with open(self.config_path, 'r') as f:
+                    self.config.update(json.load(f))
+                self.source_path = self.config["source_path"]
+                self.dest_paths = self.config["dest_paths"]
+                self.deep_clean_paths = self.config["deep_clean_paths"]
+                self.empty_clean_path = self.config.get("empty_clean_path", "")
+                self.last_dir = self.config["last_dir"]
+                self.quarantine_dir = self.config["quarantine_dir"]
+            except Exception:
+                pass
+
+    def closeEvent(self, event):
+        self.config["source_path"] = self.source_path
+        self.config["dest_paths"] = self.dest_paths
+        self.config["deep_clean_paths"] = self.deep_clean_paths
+        self.config["empty_clean_path"] = self.empty_clean_path
+        self.config["last_dir"] = self.last_dir
+        self.config["quarantine_dir"] = self.quarantine_dir
+        if hasattr(self, 'sync_mode_combo'):
+            self.config["scan_mode_index"] = self.sync_mode_combo.currentIndex()
+            self.config["file_type_index"] = self.sync_filter_combo.currentIndex()
+            self.config["cleanup_action_index"] = self.global_cleanup_combo.currentIndex()
+            
+        with open(self.config_path, 'w') as f:
+            json.dump(self.config, f)
+        event.accept()
+
+    def setup_ui(self):
+        central_widget = QWidget()
+        self.setCentralWidget(central_widget)
+        main_layout = QHBoxLayout(central_widget)
+        main_layout.setContentsMargins(0, 0, 0, 0)
+        main_layout.setSpacing(0)
+        
+        # Sidebar
+        self.sidebar = QFrame()
+        self.sidebar.setObjectName("Sidebar")
+        self.sidebar.setFixedWidth(230)
+        sidebar_layout = QVBoxLayout(self.sidebar)
+        sidebar_layout.setContentsMargins(0, 20, 0, 0)
+        sidebar_layout.setSpacing(5)
+        
+        logo_label = QLabel("Smart Cleaner")
+        logo_font = QFont()
+        logo_font.setPointSize(18)
+        logo_font.setBold(True)
+        logo_label.setFont(logo_font)
+        logo_label.setAlignment(Qt.AlignCenter)
+        sidebar_layout.addWidget(logo_label)
+        sidebar_layout.addSpacing(20)
+        
+        self.btn_sync = QPushButton("  Compare Two Folders")
+        self.btn_sync.setObjectName("SidebarButton")
+        self.btn_sync.setIcon(qta.icon('fa5s.sync-alt', color='white'))
+        self.btn_sync.setCheckable(True)
+        self.btn_sync.setChecked(True)
+        self.btn_sync.clicked.connect(lambda: self.switch_mode(0))
+        sidebar_layout.addWidget(self.btn_sync)
+        
+        self.btn_deep = QPushButton("  Clean Single Folder")
+        self.btn_deep.setObjectName("SidebarButton")
+        self.btn_deep.setIcon(qta.icon('fa5s.broom', color='white'))
+        self.btn_deep.setCheckable(True)
+        self.btn_deep.clicked.connect(lambda: self.switch_mode(1))
+        sidebar_layout.addWidget(self.btn_deep)
+        
+        self.btn_empty = QPushButton("  Clean Empty Folders")
+        self.btn_empty.setObjectName("SidebarButton")
+        self.btn_empty.setIcon(qta.icon('fa5s.folder-minus', color='white'))
+        self.btn_empty.setCheckable(True)
+        self.btn_empty.clicked.connect(lambda: self.switch_mode(2))
+        sidebar_layout.addWidget(self.btn_empty)
+        
+        sidebar_layout.addStretch()
+        
+        # Global Settings
+        settings_frame = QFrame()
+        settings_frame.setStyleSheet("background-color: #2a2a2a; border-radius: 5px;")
+        set_lay = QVBoxLayout(settings_frame)
+        set_lay.addWidget(QLabel("Cleanup Action:"))
+        self.global_cleanup_combo = QComboBox()
+        self.global_cleanup_combo.addItems(["Recycle Bin", "Move to Quarantine"])
+        self.global_cleanup_combo.setStyleSheet("padding: 5px; background: #333; color: white;")
+        self.global_cleanup_combo.currentIndexChanged.connect(self.on_cleanup_action_changed)
+        set_lay.addWidget(self.global_cleanup_combo)
+        
+        self.btn_quarantine = QPushButton("Set Quarantine Dir")
+        self.btn_quarantine.clicked.connect(self.pick_quarantine)
+        self.btn_quarantine.hide()
+        set_lay.addWidget(self.btn_quarantine)
+        
+        self.btn_clear_cache = QPushButton("Clear Cache")
+        self.btn_clear_cache.setObjectName("DangerButton")
+        self.btn_clear_cache.clicked.connect(self.clear_cache)
+        set_lay.addWidget(self.btn_clear_cache)
+        
+        sidebar_layout.addWidget(settings_frame)
+        sidebar_layout.addSpacing(10)
+        
+        bottom_tools_layout = QHBoxLayout()
+        bottom_tools_layout.setContentsMargins(10, 0, 10, 10)
+        
+        btn_info = QPushButton()
+        btn_info.setIcon(qta.icon('fa5s.info-circle', color='#aaaaaa'))
+        btn_info.setToolTip("Smart File Cleaner safely finds duplicate images, documents, and videos.\nUse 'Compare Two Folders' to safely clean a target folder against a master backup.\nUse 'Clean Single Folder' to remove duplicates within one directory.\nUse 'Clean Empty Folders' to sweep up abandoned directories.")
+        btn_info.setStyleSheet("background: transparent; border: none;")
+        
+        btn_recycle = QPushButton()
+        btn_recycle.setIcon(qta.icon('fa5s.trash-restore', color='#aaaaaa'))
+        btn_recycle.setToolTip("Open Recycle Bin")
+        btn_recycle.setStyleSheet("background: transparent; border: none;")
+        btn_recycle.clicked.connect(lambda: os.startfile("shell:RecycleBinFolder"))
+        
+        bottom_tools_layout.addWidget(btn_info)
+        bottom_tools_layout.addStretch()
+        bottom_tools_layout.addWidget(btn_recycle)
+        sidebar_layout.addLayout(bottom_tools_layout)
+        
+        # Main Content
+        self.content_stack = QStackedWidget()
+        self.content_stack.addWidget(self.create_source_sync_page())
+        self.content_stack.addWidget(self.create_deep_clean_page())
+        self.content_stack.addWidget(self.create_empty_clean_page())
+        
+        main_content_layout = QVBoxLayout()
+        main_content_layout.setContentsMargins(0, 0, 0, 0)
+        main_content_layout.setSpacing(0)
+        main_content_layout.addWidget(self.content_stack, stretch=1)
+        
+        # Progress Bar Footer
+        self.progress_frame = QFrame()
+        self.progress_frame.setObjectName("ProgressFrame")
+        self.progress_frame.hide()
+        prog_layout = QHBoxLayout(self.progress_frame)
+        prog_layout.setContentsMargins(20, 10, 20, 10)
+        self.lbl_progress_status = QLabel("Scanning...")
+        self.lbl_progress_status.setFixedWidth(150)
+        self.progress_bar = QProgressBar()
+        self.progress_bar.setTextVisible(True)
+        
+        self.btn_cancel = QPushButton("Cancel")
+        self.btn_cancel.setObjectName("DangerButton")
+        self.btn_cancel.clicked.connect(self.cancel_scan)
+        
+        prog_layout.addWidget(self.lbl_progress_status)
+        prog_layout.addWidget(self.progress_bar, stretch=1)
+        prog_layout.addWidget(self.btn_cancel)
+        main_content_layout.addWidget(self.progress_frame)
+        
+        main_layout.addWidget(self.sidebar)
+        main_layout.addLayout(main_content_layout, stretch=1)
+        
+    def apply_config(self):
+        if self.source_path:
+            self.lbl_source.setText(f"Master: {self.source_path}")
+            self.lbl_source.setStyleSheet("color: #ffffff;")
+        if self.dest_paths:
+            self.lbl_dest.setText(f"Target: {self.dest_paths[0]}")
+            self.lbl_dest.setStyleSheet("color: #ffffff;")
+        if self.deep_clean_paths:
+            self.lbl_deep.setText(f"Target: {self.deep_clean_paths[0]}")
+            self.lbl_deep.setStyleSheet("color: #ffffff;")
+        if self.empty_clean_path:
+            self.lbl_empty.setText(f"Target: {self.empty_clean_path}")
+            self.lbl_empty.setStyleSheet("color: #ffffff;")
+            
+        self.sync_mode_combo.blockSignals(True)
+        self.sync_mode_combo.setCurrentIndex(self.config.get("scan_mode_index", 0))
+        self.sync_mode_combo.blockSignals(False)
+        
+        self.deep_mode_combo.blockSignals(True)
+        self.deep_mode_combo.setCurrentIndex(self.config.get("scan_mode_index", 0))
+        self.deep_mode_combo.blockSignals(False)
+        
+        self.sync_filter_combo.setCurrentIndex(self.config.get("file_type_index", 0))
+        self.deep_filter_combo.setCurrentIndex(self.config.get("file_type_index", 0))
+        
+        cidx = self.config.get("cleanup_action_index", 0)
+        self.global_cleanup_combo.setCurrentIndex(cidx)
+        self.on_cleanup_action_changed(cidx)
+        
+    def on_cleanup_action_changed(self, idx):
+        if idx == 1:
+            self.btn_quarantine.show()
+            if not self.quarantine_dir:
+                self.btn_quarantine.setText("Select Quarantine Folder")
+            else:
+                self.btn_quarantine.setText(f"Dir: {os.path.basename(self.quarantine_dir)}")
+        else:
+            self.btn_quarantine.hide()
+
+    def pick_quarantine(self):
+        path = QFileDialog.getExistingDirectory(self, "Select Quarantine Directory", self.last_dir)
+        if path:
+            self.quarantine_dir = os.path.normpath(path)
+            self.last_dir = self.quarantine_dir
+            self.btn_quarantine.setText(f"Dir: {os.path.basename(self.quarantine_dir)}")
+
+    def get_cleanup_action(self):
+        action = "recycle"
+        if self.global_cleanup_combo.currentIndex() == 1:
+            if not self.quarantine_dir:
+                QMessageBox.warning(self, "Quarantine Not Set", "Please select a Quarantine Folder in the sidebar first!")
+                return None, None
+            action = "move"
+        return action, self.quarantine_dir
+
+    def get_file_extensions_from_filter(self, combo: QComboBox):
+        idx = combo.currentIndex()
+        if idx == 0: return None
+        if idx == 1: return ['.jpg', '.jpeg', '.png', '.gif', '.bmp', '.webp']
+        if idx == 2: return ['.mp4', '.mkv', '.avi', '.mov', '.wmv']
+        if idx == 3: return ['.pdf', '.doc', '.docx', '.txt', '.xlsx']
+        return None
+        
+    def export_csv(self, is_sync_mode):
+        results = self.sync_results_data if is_sync_mode else self.deep_results_data
+        if not results:
+            QMessageBox.information(self, "Export", "No results to export.")
+            return
+        path, _ = QFileDialog.getSaveFileName(self, "Save CSV", "", "CSV Files (*.csv)")
+        if path:
+            try:
+                with open(path, 'w', newline='', encoding='utf-8') as f:
+                    writer = csv.writer(f)
+                    if is_sync_mode:
+                        writer.writerow(["Source File", "Duplicate File"])
+                        for row in results:
+                            writer.writerow(row)
+                    else:
+                        max_files = max([len(r) for r in results]) if results else 0
+                        header = ["Group"] + [f"File {i+1}" for i in range(max_files)]
+                        writer.writerow(header)
+                        for row in results:
+                            padded_row = list(row) + [""] * (max_files - len(row))
+                            writer.writerow([os.path.basename(row[0])] + padded_row)
+                QMessageBox.information(self, "Success", "Exported successfully!")
+            except Exception as e:
+                QMessageBox.critical(self, "Error", str(e))
+
+    def switch_mode(self, index):
+        self.content_stack.setCurrentIndex(index)
+        self.btn_sync.setChecked(index == 0)
+        self.btn_deep.setChecked(index == 1)
+        self.btn_empty.setChecked(index == 2)
+
+    def cancel_scan(self):
+        self.engine.cancel()
+        self._scan_cancelled = True
+
+    def clear_cache(self):
+        reply = QMessageBox.question(
+            self, "Clear Cache",
+            "This will delete all cached hash data. Subsequent scans will be slower.\n\nAre you sure?",
+            QMessageBox.Yes | QMessageBox.No
+        )
+        if reply == QMessageBox.Yes:
+            self.engine.clear_cache()
+            QMessageBox.information(self, "Cache Cleared", "Hash cache has been cleared successfully!")
+        
+        
+    def create_source_sync_page(self):
+        page = QWidget()
+        layout = QVBoxLayout(page)
+        layout.setContentsMargins(40, 40, 40, 40)
+        layout.setSpacing(20)
+        
+        title = QLabel("Compare Two Folders")
+        title.setObjectName("Title")
+        desc = QLabel("Pick a 'Master Folder' to keep safe, and scan another folder to find and remove identical copies.")
+        desc.setObjectName("Subtitle")
+        
+        layout.addWidget(title)
+        layout.addWidget(desc)
+        
+        source_frame = QFrame()
+        source_layout = QHBoxLayout(source_frame)
+        source_layout.setContentsMargins(0, 0, 0, 0)
+        btn_pick_source = QPushButton("Select Master Folder")
+        btn_pick_source.setIcon(qta.icon('fa5s.folder-open', color='white'))
+        btn_pick_source.clicked.connect(self.pick_source)
+        self.lbl_source = QLabel("Master: Not Selected")
+        self.lbl_source.setStyleSheet("font-style: italic; color: #aaaaaa;")
+        source_layout.addWidget(btn_pick_source)
+        source_layout.addWidget(self.lbl_source, stretch=1)
+        layout.addWidget(source_frame)
+        
+        dest_frame = QFrame()
+        dest_layout = QHBoxLayout(dest_frame)
+        dest_layout.setContentsMargins(0, 0, 0, 0)
+        btn_pick_dest = QPushButton("Select Folder to Clean")
+        btn_pick_dest.setIcon(qta.icon('fa5s.folder-open', color='white'))
+        btn_pick_dest.clicked.connect(self.pick_dest)
+        self.lbl_dest = QLabel("Target: Not Selected")
+        self.lbl_dest.setStyleSheet("font-style: italic; color: #aaaaaa;")
+        dest_layout.addWidget(btn_pick_dest)
+        dest_layout.addWidget(self.lbl_dest, stretch=1)
+        layout.addWidget(dest_frame)
+        
+        # Scan Mode & Filter
+        mode_layout = QHBoxLayout()
+        mode_layout.addWidget(QLabel("Scan Mode:"))
+        self.sync_mode_combo = QComboBox()
+        self.sync_mode_combo.addItems(["Exact Match", "Filename Match", "Visual Match (aHash - Fast)", "Visual Match (dHash - Accurate)", "Visual Match (pHash - High Accuracy)", "Visual Match (Strict - Screenshots)"])
+        self.sync_mode_combo.setStyleSheet("padding: 5px; background-color: #333; color: white;")
+        self.sync_mode_combo.currentIndexChanged.connect(self.show_visual_warning)
+        mode_layout.addWidget(self.sync_mode_combo)
+        
+        mode_layout.addSpacing(20)
+        mode_layout.addWidget(QLabel("File Type:"))
+        self.sync_filter_combo = QComboBox()
+        self.sync_filter_combo.addItems(["All Files", "Images Only", "Videos Only", "Documents Only"])
+        self.sync_filter_combo.setStyleSheet("padding: 5px; background-color: #333; color: white;")
+        mode_layout.addWidget(self.sync_filter_combo)
+        mode_layout.addStretch()
+        layout.addLayout(mode_layout)
+        
+        # Buttons
+        btn_lay = QHBoxLayout()
+        self.btn_start_sync = QPushButton("Start Scan")
+        self.btn_start_sync.setObjectName("PrimaryButton")
+        self.btn_start_sync.setIcon(qta.icon('fa5s.play', color='white'))
+        self.btn_start_sync.clicked.connect(self.start_sync_scan)
+        
+        self.btn_export_sync = QPushButton("Export to CSV")
+        self.btn_export_sync.setIcon(qta.icon('fa5s.file-csv', color='white'))
+        self.btn_export_sync.clicked.connect(lambda: self.export_csv(True))
+        self.btn_export_sync.setEnabled(False)
+        
+        btn_lay.addWidget(self.btn_start_sync)
+        btn_lay.addWidget(self.btn_export_sync)
+        btn_lay.addStretch()
+        layout.addLayout(btn_lay)
+        
+        layout.addWidget(QLabel("Results:"))
+        self.sync_results_layout = QVBoxLayout()
+        self.sync_results_layout.setSpacing(10)
+        self.sync_results_layout.addStretch()
+        sync_results_container = QWidget()
+        sync_results_container.setLayout(self.sync_results_layout)
+        self.sync_scroll = QScrollArea()
+        self.sync_scroll.setWidgetResizable(True)
+        self.sync_scroll.setWidget(sync_results_container)
+        self.sync_bulk_frame = QFrame()
+        self.sync_bulk_frame.hide()
+        bulk_lay = QHBoxLayout(self.sync_bulk_frame)
+        bulk_lay.setContentsMargins(0, 0, 0, 0)
+        bulk_lay.addWidget(QLabel("Bulk Action:"))
+        btn_bk_new = QPushButton(" Keep Newest")
+        btn_bk_new.setIcon(qta.icon('fa5s.calendar-plus', color='white'))
+        btn_bk_new.clicked.connect(lambda: self.bulk_smart_delete_sync("newest"))
+        btn_bk_old = QPushButton(" Keep Oldest")
+        btn_bk_old.setIcon(qta.icon('fa5s.calendar-minus', color='white'))
+        btn_bk_old.clicked.connect(lambda: self.bulk_smart_delete_sync("oldest"))
+        btn_bk_lar = QPushButton(" Keep Largest")
+        btn_bk_lar.setIcon(qta.icon('fa5s.expand', color='white'))
+        btn_bk_lar.clicked.connect(lambda: self.bulk_smart_delete_sync("largest"))
+        btn_bk_sho = QPushButton(" Keep Shortest")
+        btn_bk_sho.setIcon(qta.icon('fa5s.compress-alt', color='white'))
+        btn_bk_sho.clicked.connect(lambda: self.bulk_smart_delete_sync("shortest_name"))
+        bulk_lay.addWidget(btn_bk_new)
+        bulk_lay.addWidget(btn_bk_old)
+        bulk_lay.addWidget(btn_bk_lar)
+        bulk_lay.addWidget(btn_bk_sho)
+        bulk_lay.addStretch()
+        layout.addWidget(self.sync_bulk_frame)
+        
+        layout.addWidget(self.sync_scroll, stretch=2)
+        
+        return page
+        
+    def create_deep_clean_page(self):
+        page = QWidget()
+        layout = QVBoxLayout(page)
+        layout.setContentsMargins(40, 40, 40, 40)
+        layout.setSpacing(20)
+        
+        title = QLabel("Clean Single Folder")
+        title.setObjectName("Title")
+        desc = QLabel("Scan a single folder to find and remove any duplicate files hiding inside it.")
+        desc.setObjectName("Subtitle")
+        layout.addWidget(title)
+        layout.addWidget(desc)
+        
+        deep_frame = QFrame()
+        deep_layout = QHBoxLayout(deep_frame)
+        deep_layout.setContentsMargins(0, 0, 0, 0)
+        btn_pick_deep = QPushButton("Select Folder to Clean")
+        btn_pick_deep.setIcon(qta.icon('fa5s.folder-open', color='white'))
+        btn_pick_deep.clicked.connect(self.pick_deep_clean_path)
+        self.lbl_deep = QLabel("Target: Not Selected")
+        self.lbl_deep.setStyleSheet("font-style: italic; color: #aaaaaa;")
+        deep_layout.addWidget(btn_pick_deep)
+        deep_layout.addWidget(self.lbl_deep, stretch=1)
+        layout.addWidget(deep_frame)
+        
+        # Scan Mode & Filter
+        mode_layout = QHBoxLayout()
+        mode_layout.addWidget(QLabel("Scan Mode:"))
+        self.deep_mode_combo = QComboBox()
+        self.deep_mode_combo.addItems(["Exact Match", "Filename Match", "Visual Match (aHash - Fast)", "Visual Match (dHash - Accurate)", "Visual Match (pHash - High Accuracy)", "Visual Match (Strict - Screenshots)"])
+        self.deep_mode_combo.setStyleSheet("padding: 5px; background-color: #333; color: white;")
+        self.deep_mode_combo.currentIndexChanged.connect(self.show_visual_warning)
+        mode_layout.addWidget(self.deep_mode_combo)
+        
+        mode_layout.addSpacing(20)
+        mode_layout.addWidget(QLabel("File Type:"))
+        self.deep_filter_combo = QComboBox()
+        self.deep_filter_combo.addItems(["All Files", "Images Only", "Videos Only", "Documents Only"])
+        self.deep_filter_combo.setStyleSheet("padding: 5px; background-color: #333; color: white;")
+        mode_layout.addWidget(self.deep_filter_combo)
+        mode_layout.addStretch()
+        layout.addLayout(mode_layout)
+        
+        btn_lay = QHBoxLayout()
+        self.btn_start_deep = QPushButton("Start Deep Scan")
+        self.btn_start_deep.setObjectName("PrimaryButton")
+        self.btn_start_deep.setStyleSheet("background-color: #2e8b57;")
+        self.btn_start_deep.setIcon(qta.icon('fa5s.play', color='white'))
+        self.btn_start_deep.clicked.connect(self.start_deep_scan)
+        
+        self.btn_export_deep = QPushButton("Export to CSV")
+        self.btn_export_deep.setIcon(qta.icon('fa5s.file-csv', color='white'))
+        self.btn_export_deep.clicked.connect(lambda: self.export_csv(False))
+        self.btn_export_deep.setEnabled(False)
+        
+        btn_lay.addWidget(self.btn_start_deep)
+        btn_lay.addWidget(self.btn_export_deep)
+        btn_lay.addStretch()
+        layout.addLayout(btn_lay)
+        
+        layout.addWidget(QLabel("Results:"))
+        self.deep_results_layout = QVBoxLayout()
+        self.deep_results_layout.setSpacing(15)
+        self.deep_results_layout.addStretch()
+        deep_results_container = QWidget()
+        deep_results_container.setLayout(self.deep_results_layout)
+        self.deep_scroll = QScrollArea()
+        self.deep_scroll.setWidgetResizable(True)
+        self.deep_scroll.setWidget(deep_results_container)
+        self.deep_bulk_frame = QFrame()
+        self.deep_bulk_frame.hide()
+        dbulk_lay = QHBoxLayout(self.deep_bulk_frame)
+        dbulk_lay.setContentsMargins(0, 0, 0, 0)
+        dbulk_lay.addWidget(QLabel("Bulk Action:"))
+        btn_dbk_new = QPushButton(" Keep Newest")
+        btn_dbk_new.setIcon(qta.icon('fa5s.calendar-plus', color='white'))
+        btn_dbk_new.clicked.connect(lambda: self.bulk_smart_delete_deep("newest"))
+        btn_dbk_old = QPushButton(" Keep Oldest")
+        btn_dbk_old.setIcon(qta.icon('fa5s.calendar-minus', color='white'))
+        btn_dbk_old.clicked.connect(lambda: self.bulk_smart_delete_deep("oldest"))
+        btn_dbk_lar = QPushButton(" Keep Largest")
+        btn_dbk_lar.setIcon(qta.icon('fa5s.expand', color='white'))
+        btn_dbk_lar.clicked.connect(lambda: self.bulk_smart_delete_deep("largest"))
+        btn_dbk_sho = QPushButton(" Keep Shortest")
+        btn_dbk_sho.setIcon(qta.icon('fa5s.compress-alt', color='white'))
+        btn_dbk_sho.clicked.connect(lambda: self.bulk_smart_delete_deep("shortest_name"))
+        dbulk_lay.addWidget(btn_dbk_new)
+        dbulk_lay.addWidget(btn_dbk_old)
+        dbulk_lay.addWidget(btn_dbk_lar)
+        dbulk_lay.addWidget(btn_dbk_sho)
+        dbulk_lay.addStretch()
+        layout.addWidget(self.deep_bulk_frame)
+        
+        layout.addWidget(self.deep_scroll, stretch=2)
+        
+        return page
+
+    def create_empty_clean_page(self):
+        page = QWidget()
+        layout = QVBoxLayout(page)
+        layout.setContentsMargins(40, 40, 40, 40)
+        layout.setSpacing(20)
+        
+        title = QLabel("Clean Empty Folders")
+        title.setObjectName("Title")
+        desc = QLabel("Scan and safely remove any folders that contain absolutely no files.")
+        desc.setObjectName("Subtitle")
+        layout.addWidget(title)
+        layout.addWidget(desc)
+        
+        empty_frame = QFrame()
+        empty_layout = QHBoxLayout(empty_frame)
+        empty_layout.setContentsMargins(0, 0, 0, 0)
+        btn_pick_empty = QPushButton("Select Target Folder")
+        btn_pick_empty.setIcon(qta.icon('fa5s.folder-open', color='white'))
+        btn_pick_empty.clicked.connect(self.pick_empty_clean_path)
+        self.lbl_empty = QLabel("Target: Not Selected")
+        self.lbl_empty.setStyleSheet("font-style: italic; color: #aaaaaa;")
+        empty_layout.addWidget(btn_pick_empty)
+        empty_layout.addWidget(self.lbl_empty, stretch=1)
+        layout.addWidget(empty_frame)
+        
+        self.btn_start_empty = QPushButton("Sweep Empty Folders")
+        self.btn_start_empty.setObjectName("PrimaryButton")
+        self.btn_start_empty.setStyleSheet("background-color: #2e8b57;")
+        self.btn_start_empty.setIcon(qta.icon('fa5s.play', color='white'))
+        self.btn_start_empty.clicked.connect(self.start_empty_scan)
+        layout.addWidget(self.btn_start_empty, alignment=Qt.AlignLeft)
+        
+        layout.addWidget(QLabel("Removed Folders:"))
+        self.empty_results_layout = QVBoxLayout()
+        self.empty_results_layout.setSpacing(5)
+        self.empty_results_layout.addStretch()
+        empty_results_container = QWidget()
+        empty_results_container.setLayout(self.empty_results_layout)
+        self.empty_scroll = QScrollArea()
+        self.empty_scroll.setWidgetResizable(True)
+        self.empty_scroll.setWidget(empty_results_container)
+        layout.addWidget(self.empty_scroll, stretch=2)
+        
+        return page
+
+    def show_visual_warning(self, index):
+        if index >= 2:
+            QMessageBox.warning(self, "Performance Warning", "Visual Match algorithms analyze the actual pixels of your images.\n\nThis is highly CPU-intensive and may take significantly longer than an Exact Match scan. pHash and dHash are slower than aHash.")
+
+    def is_scan_running(self):
+        return hasattr(self, 'worker') and self.worker.isRunning()
+
+    def clear_layout(self, layout):
+        while layout.count():
+            item = layout.takeAt(0)
+            widget = item.widget()
+            if widget:
+                widget.deleteLater()
+            elif item.layout():
+                self.clear_layout(item.layout())
+
+    def create_thumbnail(self, path: str, size: int = 50) -> QLabel:
+        lbl = HoverImageLabel(path, original_size=size, zoom_size=300)
+        lbl.setFixedSize(size, size)
+        lbl.setStyleSheet("background-color: #2a2a2a; border-radius: 4px; border: 1px solid #444;")
+        lbl.setAlignment(Qt.AlignCenter)
+        
+        ext = os.path.splitext(path)[1].lower()
+        if ext in ['.png', '.jpg', '.jpeg', '.bmp', '.gif', '.webp']:
+            pixmap = QPixmap(path)
+            if not pixmap.isNull():
+                lbl.setPixmap(pixmap.scaled(size - 4, size - 4, Qt.KeepAspectRatio, Qt.SmoothTransformation))
+                return lbl
+        icon = qta.icon('fa5s.file-alt', color='#777777')
+        lbl.setPixmap(icon.pixmap(size // 2, size // 2))
+        return lbl
+
+    def pick_source(self):
+        path = QFileDialog.getExistingDirectory(self, "Select Source Directory", self.last_dir)
+        if path:
+            path = os.path.normpath(path)
+            self.last_dir = path
+            self.source_path = path
+            self.lbl_source.setText(f"Master: {path}")
+            self.lbl_source.setStyleSheet("color: #ffffff;")
+            
+    def pick_dest(self):
+        path = QFileDialog.getExistingDirectory(self, "Select Target Directory", self.last_dir)
+        if path:
+            path = os.path.normpath(path)
+            self.last_dir = path
+            self.dest_paths = [path]
+            self.lbl_dest.setText(f"Target: {path}")
+            self.lbl_dest.setStyleSheet("color: #ffffff;")
+            
+    def pick_deep_clean_path(self):
+        path = QFileDialog.getExistingDirectory(self, "Select Target Directory", self.last_dir)
+        if path:
+            path = os.path.normpath(path)
+            self.last_dir = path
+            self.deep_clean_paths = [path]
+            self.lbl_deep.setText(f"Target: {path}")
+            self.lbl_deep.setStyleSheet("color: #ffffff;")
+            
+    def pick_empty_clean_path(self):
+        path = QFileDialog.getExistingDirectory(self, "Select Target Directory", self.last_dir)
+        if path:
+            path = os.path.normpath(path)
+            self.last_dir = path
+            self.empty_clean_path = path
+            self.lbl_empty.setText(f"Target: {path}")
+            self.lbl_empty.setStyleSheet("color: #ffffff;")
+
+    def start_sync_scan(self):
+        if self.is_scan_running():
+            QMessageBox.warning(self, "Scan in Progress", "A scan is already running. Please wait for it to finish before starting a new one.")
+            return
+            
+        if not self.source_path:
+            QMessageBox.warning(self, "Input Error", "Please select a master folder!")
+            return
+            
+        self.btn_start_sync.setEnabled(False)
+        self.btn_start_sync.setText("Scanning...")
+        self.btn_export_sync.setEnabled(False)
+        self.btn_sync.setIcon(qta.icon('fa5s.sync-alt', color='white', animation=qta.Spin(self.btn_sync)))
+        self.clear_layout(self.sync_results_layout)
+        self.sync_results_layout.addStretch()
+        
+        self.progress_frame.show()
+        self.progress_bar.setValue(0)
+        self.lbl_progress_status.setText("Initializing...")
+        
+        mode_text = self.sync_mode_combo.currentText()
+        scan_mode = "exact"
+        if mode_text == "Filename Match": scan_mode = "filename"
+        elif mode_text == "Visual Match (aHash - Fast)": scan_mode = "visual_ahash"
+        elif mode_text == "Visual Match (dHash - Accurate)": scan_mode = "visual_dhash"
+        elif mode_text == "Visual Match (pHash - High Accuracy)": scan_mode = "visual_phash"
+        elif mode_text == "Visual Match (Strict - Screenshots)": scan_mode = "visual_strict_phash"
+        
+        filters = self.get_file_extensions_from_filter(self.sync_filter_combo)
+        
+        self._scan_cancelled = False
+        self.engine.reset_cancel()
+        self.worker = WorkerThread(self.engine.source_sync_scan, self.source_path, self.dest_paths, ignore_list=['windows', '$recycle.bin', 'program files'], scan_mode=scan_mode, allowed_extensions=filters)
+        self.engine.progress_callback = self.worker.progress_signal.emit
+        self.worker.progress_signal.connect(self.update_progress)
+        self.worker.finished_signal.connect(self.display_sync_results)
+        self.worker.start()
+        
+    def update_progress(self, current, total, status_msg):
+        self.progress_bar.setMaximum(total if total > 0 else 1)
+        self.progress_bar.setValue(current)
+        self.lbl_progress_status.setText(status_msg)
+
+    def display_sync_results(self, dups):
+        self.progress_frame.hide()
+        self.btn_start_sync.setEnabled(True)
+        self.btn_start_sync.setText("Start Scan")
+        self.btn_sync.setIcon(qta.icon('fa5s.sync-alt', color='white'))
+        
+        if getattr(self, '_scan_cancelled', False):
+            self._scan_cancelled = False
+            QMessageBox.information(self, "Scan Cancelled", "The scan was cancelled successfully.")
+            return
+        
+        self.btn_export_sync.setEnabled(len(dups) > 0)
+        self.sync_results_data = dups
+        
+        stretch_item = self.sync_results_layout.takeAt(self.sync_results_layout.count() - 1)
+        
+        if not dups:
+            lbl = QLabel("No duplicates found.")
+            lbl.setAlignment(Qt.AlignCenter)
+            self.sync_results_layout.addWidget(lbl)
+            self.sync_bulk_frame.hide()
+        else:
+            self.sync_bulk_frame.show()
+            for src_path, dest_path in dups:
+                card = QFrame()
+                card.setObjectName("Card")
+                main_card_layout = QVBoxLayout(card)
+                main_card_layout.setContentsMargins(15, 10, 15, 10)
+                main_card_layout.setSpacing(10)
+                
+                header = QFrame()
+                header.setObjectName("CardHeader")
+                header_layout = QHBoxLayout(header)
+                header_layout.setContentsMargins(0, 0, 0, 0)
+                
+                thumb = self.create_thumbnail(src_path, 40)
+                header_layout.addWidget(thumb)
+                
+                btn_keep_newest = QPushButton(" Newest")
+                btn_keep_newest.setIcon(qta.icon('fa5s.calendar-plus', color='white'))
+                btn_keep_newest.clicked.connect(lambda checked=False, g=[src_path, dest_path], c=card: self.smart_delete(g, "newest", c))
+                
+                btn_keep_oldest = QPushButton(" Oldest")
+                btn_keep_oldest.setIcon(qta.icon('fa5s.calendar-minus', color='white'))
+                btn_keep_oldest.clicked.connect(lambda checked=False, g=[src_path, dest_path], c=card: self.smart_delete(g, "oldest", c))
+                
+                btn_keep_largest = QPushButton(" Largest")
+                btn_keep_largest.setIcon(qta.icon('fa5s.expand', color='white'))
+                btn_keep_largest.clicked.connect(lambda checked=False, g=[src_path, dest_path], c=card: self.smart_delete(g, "largest", c))
+                
+                btn_keep_shortest = QPushButton(" Shortest")
+                btn_keep_shortest.setIcon(qta.icon('fa5s.compress-alt', color='white'))
+                btn_keep_shortest.clicked.connect(lambda checked=False, g=[src_path, dest_path], c=card: self.smart_delete(g, "shortest_name", c))
+                
+                header_layout.addStretch()
+                header_layout.addWidget(btn_keep_newest)
+                header_layout.addWidget(btn_keep_oldest)
+                header_layout.addWidget(btn_keep_largest)
+                header_layout.addWidget(btn_keep_shortest)
+                
+                main_card_layout.addWidget(header)
+                
+                import datetime
+                
+                # Source Row
+                src_row = QHBoxLayout()
+                try:
+                    src_size = format_size(os.path.getsize(src_path))
+                    src_mtime = datetime.datetime.fromtimestamp(os.path.getmtime(src_path)).strftime('%Y-%m-%d %H:%M')
+                except Exception:
+                    src_size = "Unknown"
+                    src_mtime = "Unknown"
+                    
+                lbl_src = QLabel(f"<b>Source:</b> {src_path}<br><span style='color:#aaaaaa; font-size:11px;'>Size: {src_size} | Modified: {src_mtime}</span>")
+                lbl_src.setWordWrap(True)
+                lbl_src.setStyleSheet("font-size: 13px;")
+                src_row.addWidget(lbl_src, stretch=1)
+                
+                btn_preview_src = QPushButton()
+                btn_preview_src.setObjectName("PrimaryButton")
+                btn_preview_src.setStyleSheet("background-color: #d15000;")
+                btn_preview_src.setFixedSize(30, 30)
+                btn_preview_src.setIcon(qta.icon('fa5s.eye', color='white'))
+                btn_preview_src.setToolTip("Preview Source File")
+                btn_preview_src.clicked.connect(lambda checked=False, p=src_path: os.startfile(p))
+                
+                btn_del_src = QPushButton()
+                btn_del_src.setObjectName("DangerButton")
+                btn_del_src.setFixedSize(30, 30)
+                btn_del_src.setIcon(qta.icon('fa5s.trash-alt', color='white'))
+                btn_del_src.setToolTip(f"Cleanup Source")
+                btn_del_src.clicked.connect(lambda checked=False, p=src_path, c=card: self.delete_file(p, c))
+                
+                src_row.addWidget(btn_preview_src)
+                src_row.addWidget(btn_del_src)
+                
+                main_card_layout.addLayout(src_row)
+                
+                # Dest Row
+                dest_row = QHBoxLayout()
+                try:
+                    dest_size = format_size(os.path.getsize(dest_path))
+                    dest_mtime = datetime.datetime.fromtimestamp(os.path.getmtime(dest_path)).strftime('%Y-%m-%d %H:%M')
+                except Exception:
+                    dest_size = "Unknown"
+                    dest_mtime = "Unknown"
+                    
+                lbl_dest = QLabel(f"<b>Dest:</b> {dest_path}<br><span style='color:#aaaaaa; font-size:11px;'>Size: {dest_size} | Modified: {dest_mtime}</span>")
+                lbl_dest.setWordWrap(True)
+                lbl_dest.setStyleSheet("font-size: 13px;")
+                dest_row.addWidget(lbl_dest, stretch=1)
+                
+                btn_preview_dest = QPushButton()
+                btn_preview_dest.setObjectName("PrimaryButton")
+                btn_preview_dest.setFixedSize(30, 30)
+                btn_preview_dest.setIcon(qta.icon('fa5s.eye', color='white'))
+                btn_preview_dest.setToolTip("Preview Destination File")
+                btn_preview_dest.clicked.connect(lambda checked=False, p=dest_path: os.startfile(p))
+                
+                btn_del_dest = QPushButton()
+                btn_del_dest.setObjectName("DangerButton")
+                btn_del_dest.setStyleSheet("background-color: #d15000;")
+                btn_del_dest.setFixedSize(30, 30)
+                btn_del_dest.setIcon(qta.icon('fa5s.trash-alt', color='white'))
+                btn_del_dest.setToolTip("Cleanup Destination")
+                btn_del_dest.clicked.connect(lambda checked=False, p=dest_path, c=card: self.delete_file(p, c))
+                
+                dest_row.addWidget(btn_preview_dest)
+                dest_row.addWidget(btn_del_dest)
+                
+                main_card_layout.addLayout(dest_row)
+                
+                self.sync_results_layout.addWidget(card)
+                
+        self.sync_results_layout.addStretch()
+        
+    def start_deep_scan(self):
+        if self.is_scan_running():
+            QMessageBox.warning(self, "Scan in Progress", "A scan is already running. Please wait for it to finish before starting a new one.")
+            return
+            
+        if not self.deep_clean_paths:
+            QMessageBox.warning(self, "Input Error", "Please add at least one folder!")
+            return
+            
+        self.btn_start_deep.setEnabled(False)
+        self.btn_start_deep.setText("Scanning...")
+        self.btn_export_deep.setEnabled(False)
+        self.btn_deep.setIcon(qta.icon('fa5s.broom', color='white', animation=SweepAnimation(self.btn_deep)))
+        self.clear_layout(self.deep_results_layout)
+        self.deep_results_layout.addStretch()
+        
+        self.progress_frame.show()
+        self.progress_bar.setValue(0)
+        self.lbl_progress_status.setText("Initializing...")
+        
+        mode_text = self.deep_mode_combo.currentText()
+        scan_mode = "exact"
+        if mode_text == "Filename Match": scan_mode = "filename"
+        elif mode_text == "Visual Match (aHash - Fast)": scan_mode = "visual_ahash"
+        elif mode_text == "Visual Match (dHash - Accurate)": scan_mode = "visual_dhash"
+        elif mode_text == "Visual Match (pHash - High Accuracy)": scan_mode = "visual_phash"
+        elif mode_text == "Visual Match (Strict - Screenshots)": scan_mode = "visual_strict_phash"
+        
+        filters = self.get_file_extensions_from_filter(self.deep_filter_combo)
+        
+        self._scan_cancelled = False
+        self.engine.reset_cancel()
+        self.worker = WorkerThread(self.run_deep_scan_logic, scan_mode, filters)
+        self.engine.progress_callback = self.worker.progress_signal.emit
+        self.worker.progress_signal.connect(self.update_progress)
+        self.worker.finished_signal.connect(self.display_deep_results)
+        self.worker.start()
+        
+    def run_deep_scan_logic(self, scan_mode, filters):
+        size_map = self.engine.scan_folders(self.deep_clean_paths, ignore_list=['windows', '$recycle.bin', 'program files'], scan_mode=scan_mode, allowed_extensions=filters)
+        return self.engine.find_duplicates(size_map, scan_mode=scan_mode)
+        
+    def display_deep_results(self, groups):
+        self.progress_frame.hide()
+        self.btn_start_deep.setEnabled(True)
+        self.btn_start_deep.setText("Start Deep Scan")
+        self.btn_deep.setIcon(qta.icon('fa5s.broom', color='white'))
+        
+        if getattr(self, '_scan_cancelled', False):
+            self._scan_cancelled = False
+            QMessageBox.information(self, "Scan Cancelled", "The scan was cancelled successfully.")
+            return
+        
+        self.btn_export_deep.setEnabled(len(groups) > 0)
+        self.deep_results_data = groups
+        
+        stretch_item = self.deep_results_layout.takeAt(self.deep_results_layout.count() - 1)
+        
+        if not groups:
+            lbl = QLabel("No duplicates found.")
+            lbl.setAlignment(Qt.AlignCenter)
+            self.deep_results_layout.addWidget(lbl)
+            self.deep_bulk_frame.hide()
+        else:
+            self.deep_bulk_frame.show()
+            for group in groups:
+                card = QFrame()
+                card.setObjectName("Card")
+                card_layout = QVBoxLayout(card)
+                card_layout.setContentsMargins(0, 0, 0, 0)
+                card_layout.setSpacing(0)
+                
+                header = QFrame()
+                header.setObjectName("CardHeader")
+                header_layout = QHBoxLayout(header)
+                header_layout.setContentsMargins(15, 10, 15, 10)
+                
+                thumb = self.create_thumbnail(group[0], 40)
+                header_layout.addWidget(thumb)
+                
+                lbl_group = QLabel(f"Group: {os.path.basename(group[0])}")
+                lbl_group.setStyleSheet("font-weight: bold; font-size: 14px;")
+                
+                # Smart rules
+                btn_keep_newest = QPushButton(" Newest")
+                btn_keep_newest.setIcon(qta.icon('fa5s.calendar-plus', color='white'))
+                btn_keep_newest.clicked.connect(lambda checked=False, g=group, c=card: self.smart_delete(g, "newest", c))
+                
+                btn_keep_oldest = QPushButton(" Oldest")
+                btn_keep_oldest.setIcon(qta.icon('fa5s.calendar-minus', color='white'))
+                btn_keep_oldest.clicked.connect(lambda checked=False, g=group, c=card: self.smart_delete(g, "oldest", c))
+                
+                btn_keep_largest = QPushButton(" Largest")
+                btn_keep_largest.setIcon(qta.icon('fa5s.expand', color='white'))
+                btn_keep_largest.clicked.connect(lambda checked=False, g=group, c=card: self.smart_delete(g, "largest", c))
+                
+                btn_keep_shortest = QPushButton(" Shortest")
+                btn_keep_shortest.setIcon(qta.icon('fa5s.compress-alt', color='white'))
+                btn_keep_shortest.clicked.connect(lambda checked=False, g=group, c=card: self.smart_delete(g, "shortest_name", c))
+                
+                header_layout.addWidget(lbl_group, stretch=1)
+                header_layout.addWidget(btn_keep_newest)
+                header_layout.addWidget(btn_keep_oldest)
+                header_layout.addWidget(btn_keep_largest)
+                header_layout.addWidget(btn_keep_shortest)
+                
+                card_layout.addWidget(header)
+                
+                items_frame = QFrame()
+                items_layout = QVBoxLayout(items_frame)
+                items_layout.setContentsMargins(15, 10, 15, 10)
+                
+                import datetime
+                for path in group:
+                    row = QWidget()
+                    row_layout = QHBoxLayout(row)
+                    row_layout.setContentsMargins(0, 0, 0, 0)
+                    
+                    try:
+                        f_size = format_size(os.path.getsize(path))
+                        f_mtime = datetime.datetime.fromtimestamp(os.path.getmtime(path)).strftime('%Y-%m-%d %H:%M')
+                    except Exception:
+                        f_size = "Unknown"
+                        f_mtime = "Unknown"
+                        
+                    lbl_path = QLabel(f"<b>{path}</b><br><span style='color:#aaaaaa; font-size:11px;'>Size: {f_size} | Modified: {f_mtime}</span>")
+                    lbl_path.setWordWrap(True)
+                    lbl_path.setStyleSheet("font-size: 12px; color: #dddddd;")
+                    
+                    btn_preview = QPushButton()
+                    btn_preview.setObjectName("PrimaryButton")
+                    btn_preview.setFixedSize(30, 30)
+                    btn_preview.setIcon(qta.icon('fa5s.eye', color='white'))
+                    btn_preview.clicked.connect(lambda checked=False, p=path: os.startfile(p))
+                    
+                    btn_del = QPushButton()
+                    btn_del.setObjectName("DangerButton")
+                    btn_del.setFixedSize(30, 30)
+                    btn_del.setIcon(qta.icon('fa5s.times', color='white'))
+                    btn_del.clicked.connect(lambda checked=False, p=path, r=row, l=items_layout, c=card: self.delete_deep_file(p, r, l, c))
+                    
+                    row_layout.addWidget(lbl_path, stretch=1)
+                    row_layout.addWidget(btn_preview)
+                    row_layout.addWidget(btn_del)
+                    items_layout.addWidget(row)
+                    
+                card_layout.addWidget(items_frame)
+                self.deep_results_layout.addWidget(card)
+                
+        self.deep_results_layout.addStretch()
+
+    def start_empty_scan(self):
+        if self.is_scan_running():
+            QMessageBox.warning(self, "Scan in Progress", "A scan is already running. Please wait for it to finish before starting a new one.")
+            return
+            
+        if not self.empty_clean_path:
+            QMessageBox.warning(self, "Input Error", "Please select a target folder!")
+            return
+            
+        self.btn_start_empty.setEnabled(False)
+        self.btn_start_empty.setText("Sweeping...")
+        self.clear_layout(self.empty_results_layout)
+        self.empty_results_layout.addStretch()
+        
+        self.worker = WorkerThread(self.engine.clean_empty_folders, self.empty_clean_path)
+        self.worker.finished_signal.connect(self.display_empty_results)
+        self.worker.start()
+
+    def display_empty_results(self, removed_folders):
+        self.btn_start_empty.setEnabled(True)
+        self.btn_start_empty.setText("Sweep Empty Folders")
+        
+        stretch_item = self.empty_results_layout.takeAt(self.empty_results_layout.count() - 1)
+        
+        if not removed_folders:
+            lbl = QLabel("No empty folders found.")
+            lbl.setAlignment(Qt.AlignCenter)
+            self.empty_results_layout.addWidget(lbl)
+        else:
+            QMessageBox.information(self, "Sweep Complete", f"Successfully removed {len(removed_folders)} empty folders!")
+            for path in removed_folders:
+                lbl = QLabel(f"Removed: {path}")
+                lbl.setStyleSheet("color: #2ecc71; font-family: monospace;")
+                self.empty_results_layout.addWidget(lbl)
+                
+        self.empty_results_layout.addStretch()
+
+    def delete_file(self, path, widget_to_remove):
+        action, qdir = self.get_cleanup_action()
+        if not action: return
+        if safe_delete(path, action, qdir):
+            widget_to_remove.deleteLater()
+        else:
+            QMessageBox.critical(self, "Error", f"Failed to cleanup {path}")
+
+    def delete_deep_file(self, path, row_widget, items_layout, card_widget):
+        action, qdir = self.get_cleanup_action()
+        if not action: return
+        if safe_delete(path, action, qdir):
+            items_layout.removeWidget(row_widget)
+            row_widget.deleteLater()
+            if items_layout.count() <= 1:
+                card_widget.deleteLater()
+        else:
+            QMessageBox.critical(self, "Error", f"Failed to cleanup {path}")
+
+    def execute_smart_rule(self, group, criteria):
+        action, qdir = self.get_cleanup_action()
+        if not action: return False
+        try:
+            if criteria == "newest":
+                sorted_group = sorted(group, key=lambda x: os.path.getmtime(x), reverse=True)
+            elif criteria == "oldest":
+                sorted_group = sorted(group, key=lambda x: os.path.getmtime(x), reverse=False)
+            elif criteria == "largest":
+                sorted_group = sorted(group, key=lambda x: os.path.getsize(x), reverse=True)
+            elif criteria == "shortest_name":
+                sorted_group = sorted(group, key=lambda x: len(os.path.basename(x)), reverse=False)
+                
+            keep = sorted_group[0]
+            success = True
+            for p in group:
+                if p != keep:
+                    if not safe_delete(p, action, qdir):
+                        success = False
+            return success
+        except Exception:
+            return False
+
+    def smart_delete(self, group, criteria, card_widget):
+        if self.execute_smart_rule(group, criteria):
+            card_widget.deleteLater()
+            QMessageBox.information(self, "Smart Clean", "Cleaned group successfully.")
+        else:
+            QMessageBox.warning(self, "Partial Success", "Some files could not be processed.")
+
+    def bulk_smart_delete_sync(self, criteria):
+        if not hasattr(self, 'sync_results_data') or not self.sync_results_data: return
+        action, qdir = self.get_cleanup_action()
+        if not action: return
+        
+        success_count = 0
+        for src, dest in self.sync_results_data:
+            if self.execute_smart_rule([src, dest], criteria):
+                success_count += 1
+                
+        QMessageBox.information(self, "Bulk Clean Complete", f"Successfully cleaned {success_count} out of {len(self.sync_results_data)} pairs.")
+        self.clear_layout(self.sync_results_layout)
+        self.sync_results_layout.addStretch()
+        self.sync_results_data = []
+        self.btn_export_sync.setEnabled(False)
+        self.sync_bulk_frame.hide()
+
+    def bulk_smart_delete_deep(self, criteria):
+        if not hasattr(self, 'deep_results_data') or not self.deep_results_data: return
+        action, qdir = self.get_cleanup_action()
+        if not action: return
+        
+        success_count = 0
+        for group in self.deep_results_data:
+            if self.execute_smart_rule(group, criteria):
+                success_count += 1
+                
+        QMessageBox.information(self, "Bulk Clean Complete", f"Successfully cleaned {success_count} out of {len(self.deep_results_data)} groups.")
+        self.clear_layout(self.deep_results_layout)
+        self.deep_results_layout.addStretch()
+        self.deep_results_data = []
+        self.btn_export_deep.setEnabled(False)
+        self.deep_bulk_frame.hide()
+
+if __name__ == "__main__":
+    app = QApplication(sys.argv)
+    window = DuplicateManagerApp()
+    window.show()
+    sys.exit(app.exec())

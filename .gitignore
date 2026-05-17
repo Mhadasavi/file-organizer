@@ -1,0 +1,88 @@
+# ──────────────────────────────────────────────
+#  DuplicateManagerApp — .gitignore
+# ──────────────────────────────────────────────
+
+# ── Runtime / Application data ──────────────
+app.log
+*.log
+
+# SQLite hash-cache (rebuilt automatically on first run)
+cache.sqlite
+*.sqlite
+*.db
+
+# User-specific config (contains personal folder paths)
+config.json
+
+# ── Python ───────────────────────────────────
+__pycache__/
+*.py[cod]
+*$py.class
+*.pyo
+*.pyd
+
+# Distribution / packaging
+build/
+dist/
+*.egg-info/
+*.egg
+MANIFEST
+
+# Virtual environments
+.venv/
+venv/
+env/
+ENV/
+.env
+
+# PyInstaller
+*.spec
+*.manifest
+
+# pip / pip-tools
+pip-log.txt
+pip-delete-this-directory.txt
+
+# ── Testing ──────────────────────────────────
+.pytest_cache/
+.coverage
+.coverage.*
+htmlcov/
+*.xml
+nosetests.xml
+
+# ── IDEs & editors ───────────────────────────
+.vscode/
+.idea/
+*.suo
+*.user
+*.swp
+*.swo
+*~
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# ── PyQt / PySide build artefacts ────────────
+*.ui.py        # auto-generated from .ui files
+*.qrc.py       # auto-generated from .qrc files
+
+# ── OS-specific ──────────────────────────────
+# Windows
+$RECYCLE.BIN/
+ehthumbs.db
+ehthumbs_vista.db
+
+# macOS
+.AppleDouble
+.LSOverride
+Icon
+._*
+.Spotlight-V100
+.Trashes
+
+# Linux
+*~
+.fuse_hidden*
+.directory
+.Trash-*
