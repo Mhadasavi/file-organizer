@@ -58,8 +58,8 @@ ImageHash     — Perceptual hashing algorithms (aHash, dHash, pHash)
 ### 1. Clone the repository
 
 ```bash
-git clone https://github.com/your-username/DuplicateManagerApp.git
-cd DuplicateManagerApp
+git clone https://github.com/your-username/file-organizer.git
+cd  file-organizer
 ```
 
 ### 2. Create & activate a virtual environment

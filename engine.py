@@ -3,6 +3,10 @@ import hashlib
 import sqlite3
 from typing import Dict, List, Set, Tuple
 
+# System / hidden files that should never be processed
+_SKIP_FILES = {".nomedia", ".ds_store", "thumbs.db", "desktop.ini"}
+
+
 class DuplicateEngine:
     def __init__(self, callback=None, progress_callback=None):
         self.callback = callback
@@ -146,6 +150,10 @@ class DuplicateEngine:
                 dirs[:] = [d for d in dirs if d.lower() not in ignore_list]
                 
                 for file in files:
+                    # Skip system / hidden files
+                    if file.lower() in _SKIP_FILES or file.startswith('.'):
+                        continue
+
                     if allowed_extensions:
                         ext = os.path.splitext(file)[1].lower()
                         if ext not in allowed_extensions:

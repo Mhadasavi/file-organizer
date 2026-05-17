@@ -3,15 +3,20 @@ os.environ["QT_API"] = "pyside6"
 import sys
 import json
 import csv
+import time
 import qtawesome as qta
 from PySide6.QtWidgets import (QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout,
                                QPushButton, QLabel, QStackedWidget, QFileDialog, QMessageBox,
-                               QScrollArea, QFrame, QSizePolicy, QSpacerItem, QProgressBar, QComboBox)
+                               QScrollArea, QFrame, QSizePolicy, QSpacerItem, QProgressBar,
+                               QComboBox, QPlainTextEdit, QTableWidget, QTableWidgetItem,
+                               QHeaderView, QSplitter)
 from PySide6.QtCore import Qt, QThread, Signal
 from PySide6.QtGui import QFont, QIcon, QPixmap
 
 from engine import DuplicateEngine
-from utils import safe_delete, format_size, setup_logging
+from organizer_engine import OrganizerEngine
+from run_log import RunLog
+from utils import safe_delete, format_size, format_duration, setup_logging
 
 STYLE_SHEET = """
 QMainWindow {
@@ -204,6 +209,7 @@ class HoverImageLabel(QLabel):
 class WorkerThread(QThread):
     finished_signal = Signal(object)
     progress_signal = Signal(int, int, str)
+    message_signal  = Signal(str)          # per-file live feed (organizer mode)
     
     def __init__(self, target, *args, **kwargs):
         super().__init__()
@@ -219,12 +225,14 @@ class DuplicateManagerApp(QMainWindow):
     def __init__(self):
         super().__init__()
         
-        self.setWindowTitle("Smart File & Photo Cleaner")
+        self.setWindowTitle("Smart File Manager")
         self.resize(1200, 800)
         self.setStyleSheet(STYLE_SHEET)
         
         setup_logging()
-        self.engine = DuplicateEngine()
+        self.engine     = DuplicateEngine()
+        self.org_engine = OrganizerEngine()
+        self.run_log    = RunLog()
         
         self.source_path = ""
         self.dest_paths = []
@@ -232,6 +240,11 @@ class DuplicateManagerApp(QMainWindow):
         self.empty_clean_path = ""
         self.last_dir = ""
         self.quarantine_dir = ""
+        
+        # Organizer state
+        self.org_source_path = ""
+        self.org_dest_path   = ""
+        self._org_start_time = 0.0
         
         self.sync_results_data = []
         self.deep_results_data = []
@@ -251,32 +264,42 @@ class DuplicateManagerApp(QMainWindow):
             "quarantine_dir": "",
             "scan_mode_index": 0,
             "file_type_index": 0,
-            "cleanup_action_index": 0
+            "cleanup_action_index": 0,
+            # Organizer keys (new)
+            "org_source_path": "",
+            "org_dest_path": "",
+            "org_mode_index": 0,
         }
         if os.path.exists(self.config_path):
             try:
                 with open(self.config_path, 'r') as f:
                     self.config.update(json.load(f))
-                self.source_path = self.config["source_path"]
-                self.dest_paths = self.config["dest_paths"]
+                self.source_path     = self.config["source_path"]
+                self.dest_paths      = self.config["dest_paths"]
                 self.deep_clean_paths = self.config["deep_clean_paths"]
                 self.empty_clean_path = self.config.get("empty_clean_path", "")
-                self.last_dir = self.config["last_dir"]
-                self.quarantine_dir = self.config["quarantine_dir"]
+                self.last_dir        = self.config["last_dir"]
+                self.quarantine_dir  = self.config["quarantine_dir"]
+                self.org_source_path = self.config.get("org_source_path", "")
+                self.org_dest_path   = self.config.get("org_dest_path", "")
             except Exception:
                 pass
 
     def closeEvent(self, event):
-        self.config["source_path"] = self.source_path
-        self.config["dest_paths"] = self.dest_paths
-        self.config["deep_clean_paths"] = self.deep_clean_paths
-        self.config["empty_clean_path"] = self.empty_clean_path
-        self.config["last_dir"] = self.last_dir
-        self.config["quarantine_dir"] = self.quarantine_dir
+        self.config["source_path"]     = self.source_path
+        self.config["dest_paths"]      = self.dest_paths
+        self.config["deep_clean_paths"]= self.deep_clean_paths
+        self.config["empty_clean_path"]= self.empty_clean_path
+        self.config["last_dir"]        = self.last_dir
+        self.config["quarantine_dir"]  = self.quarantine_dir
+        self.config["org_source_path"] = self.org_source_path
+        self.config["org_dest_path"]   = self.org_dest_path
         if hasattr(self, 'sync_mode_combo'):
-            self.config["scan_mode_index"] = self.sync_mode_combo.currentIndex()
-            self.config["file_type_index"] = self.sync_filter_combo.currentIndex()
+            self.config["scan_mode_index"]  = self.sync_mode_combo.currentIndex()
+            self.config["file_type_index"]  = self.sync_filter_combo.currentIndex()
             self.config["cleanup_action_index"] = self.global_cleanup_combo.currentIndex()
+        if hasattr(self, 'org_mode_combo'):
+            self.config["org_mode_index"] = self.org_mode_combo.currentIndex()
             
         with open(self.config_path, 'w') as f:
             json.dump(self.config, f)
@@ -328,6 +351,28 @@ class DuplicateManagerApp(QMainWindow):
         self.btn_empty.clicked.connect(lambda: self.switch_mode(2))
         sidebar_layout.addWidget(self.btn_empty)
         
+        # ── Organizer section separator ────────────────────────────────
+        sep_label = QLabel("Organize")
+        sep_font = QFont()
+        sep_font.setPointSize(18)
+        sep_font.setBold(True)
+        sep_label.setFont(sep_font)
+        sep_label.setAlignment(Qt.AlignCenter)
+        sep_label.setStyleSheet(
+            "padding: 10px 0 2px 0;"
+            "border-top: 1px solid #333333;"
+            "margin-top: 8px;"
+        )
+        sidebar_layout.addWidget(sep_label)
+
+        
+        self.btn_organize = QPushButton("  Organize Files")
+        self.btn_organize.setObjectName("SidebarButton")
+        self.btn_organize.setIcon(qta.icon('fa5s.sitemap', color='white'))
+        self.btn_organize.setCheckable(True)
+        self.btn_organize.clicked.connect(lambda: self.switch_mode(3))
+        sidebar_layout.addWidget(self.btn_organize)
+        
         sidebar_layout.addStretch()
         
         # Global Settings
@@ -375,9 +420,10 @@ class DuplicateManagerApp(QMainWindow):
         
         # Main Content
         self.content_stack = QStackedWidget()
-        self.content_stack.addWidget(self.create_source_sync_page())
-        self.content_stack.addWidget(self.create_deep_clean_page())
-        self.content_stack.addWidget(self.create_empty_clean_page())
+        self.content_stack.addWidget(self.create_source_sync_page())   # index 0
+        self.content_stack.addWidget(self.create_deep_clean_page())    # index 1
+        self.content_stack.addWidget(self.create_empty_clean_page())   # index 2
+        self.content_stack.addWidget(self.create_organize_page())      # index 3
         
         main_content_layout = QVBoxLayout()
         main_content_layout.setContentsMargins(0, 0, 0, 0)
@@ -435,6 +481,15 @@ class DuplicateManagerApp(QMainWindow):
         cidx = self.config.get("cleanup_action_index", 0)
         self.global_cleanup_combo.setCurrentIndex(cidx)
         self.on_cleanup_action_changed(cidx)
+        
+        # Restore organizer paths
+        if self.org_source_path:
+            self.lbl_org_source.setText(f"Source: {self.org_source_path}")
+            self.lbl_org_source.setStyleSheet("color: #ffffff;")
+        if self.org_dest_path:
+            self.lbl_org_dest.setText(f"Destination: {self.org_dest_path}")
+            self.lbl_org_dest.setStyleSheet("color: #ffffff;")
+        self.org_mode_combo.setCurrentIndex(self.config.get("org_mode_index", 0))
         
     def on_cleanup_action_changed(self, idx):
         if idx == 1:
@@ -500,9 +555,11 @@ class DuplicateManagerApp(QMainWindow):
         self.btn_sync.setChecked(index == 0)
         self.btn_deep.setChecked(index == 1)
         self.btn_empty.setChecked(index == 2)
+        self.btn_organize.setChecked(index == 3)
 
     def cancel_scan(self):
-        self.engine.cancel()
+        self.engine.cancel()      # duplicate engine
+        self.org_engine.cancel()  # organizer engine
         self._scan_cancelled = True
 
     def clear_cache(self):
@@ -515,7 +572,333 @@ class DuplicateManagerApp(QMainWindow):
             self.engine.clear_cache()
             QMessageBox.information(self, "Cache Cleared", "Hash cache has been cleared successfully!")
         
-        
+    # ══════════════════════════════════════════════════════════════════
+    # ORGANIZE FILES — page, pickers, engine wiring
+    # ══════════════════════════════════════════════════════════════════
+
+    def create_organize_page(self):
+        page = QWidget()
+        layout = QVBoxLayout(page)
+        layout.setContentsMargins(40, 40, 40, 40)
+        layout.setSpacing(16)
+
+        title = QLabel("Organize Files")
+        title.setObjectName("Title")
+        desc = QLabel(
+            "Move files from a source folder into date- or type-based subfolders "
+            "in a destination you choose."
+        )
+        desc.setObjectName("Subtitle")
+        desc.setWordWrap(True)
+        layout.addWidget(title)
+        layout.addWidget(desc)
+
+        # ── Source row ───────────────────────────────────────────────
+        src_frame = QFrame()
+        src_lay = QHBoxLayout(src_frame)
+        src_lay.setContentsMargins(0, 0, 0, 0)
+        btn_pick_org_src = QPushButton("Select Source Folder")
+        btn_pick_org_src.setIcon(qta.icon('fa5s.folder-open', color='white'))
+        btn_pick_org_src.clicked.connect(self.pick_org_source)
+        self.lbl_org_source = QLabel("Source: Not Selected")
+        self.lbl_org_source.setStyleSheet("font-style: italic; color: #aaaaaa;")
+        src_lay.addWidget(btn_pick_org_src)
+        src_lay.addWidget(self.lbl_org_source, stretch=1)
+        layout.addWidget(src_frame)
+
+        # ── Destination row ──────────────────────────────────────────
+        dst_frame = QFrame()
+        dst_lay = QHBoxLayout(dst_frame)
+        dst_lay.setContentsMargins(0, 0, 0, 0)
+        btn_pick_org_dst = QPushButton("Select Destination Folder")
+        btn_pick_org_dst.setIcon(qta.icon('fa5s.folder-open', color='white'))
+        btn_pick_org_dst.clicked.connect(self.pick_org_dest)
+        self.lbl_org_dest = QLabel("Destination: Not Selected")
+        self.lbl_org_dest.setStyleSheet("font-style: italic; color: #aaaaaa;")
+        dst_lay.addWidget(btn_pick_org_dst)
+        dst_lay.addWidget(self.lbl_org_dest, stretch=1)
+        layout.addWidget(dst_frame)
+
+        # ── Options row ──────────────────────────────────────────────
+        opt_frame = QFrame()
+        opt_lay = QHBoxLayout(opt_frame)
+        opt_lay.setContentsMargins(0, 0, 0, 0)
+        opt_lay.setSpacing(16)
+
+        opt_lay.addWidget(QLabel("Organize by:"))
+        self.org_mode_combo = QComboBox()
+        self.org_mode_combo.addItems([
+            "By Year  (dest/2024/file)",
+            "By Month & Year  (dest/2024/November/file)",
+            "By Extension  (dest/jpg/file)",
+        ])
+        self.org_mode_combo.setStyleSheet("padding: 5px; background-color: #333; color: white;")
+        opt_lay.addWidget(self.org_mode_combo)
+        opt_lay.addStretch()
+        layout.addWidget(opt_frame)
+
+        # ── Action buttons ───────────────────────────────────────────
+        btn_row = QHBoxLayout()
+        self.btn_start_org = QPushButton("  Start Organizing")
+        self.btn_start_org.setObjectName("PrimaryButton")
+        self.btn_start_org.setStyleSheet("background-color: #2e8b57;")
+        self.btn_start_org.setIcon(qta.icon('fa5s.play', color='white'))
+        self.btn_start_org.clicked.connect(self.start_organize)
+
+        self.btn_clear_log = QPushButton("  Clear Log")
+        self.btn_clear_log.setIcon(qta.icon('fa5s.trash-alt', color='white'))
+        self.btn_clear_log.clicked.connect(self.clear_run_log)
+
+        btn_row.addWidget(self.btn_start_org)
+        btn_row.addWidget(self.btn_clear_log)
+        btn_row.addStretch()
+        layout.addLayout(btn_row)
+
+        # ── Splitter: live feed (left) | run history table (right) ───
+        splitter = QSplitter(Qt.Horizontal)
+
+        # Live feed
+        feed_container = QWidget()
+        feed_lay = QVBoxLayout(feed_container)
+        feed_lay.setContentsMargins(0, 0, 0, 0)
+
+        # Feed header row: label + theme toggle button
+        feed_header_row = QHBoxLayout()
+        feed_header_row.setContentsMargins(0, 0, 0, 4)
+        feed_lbl = QLabel("Live Feed:")
+        feed_header_row.addWidget(feed_lbl)
+        feed_header_row.addStretch()
+
+        self._org_feed_theme = 0  # 0 = monochrome, 1 = green
+        self._feed_themes = [
+            # theme 0 — monochrome (dark terminal)
+            "background-color: #1a1a1a; color: #cccccc; "
+            "font-family: Consolas, monospace; font-size: 11px; border-radius: 4px;",
+            # theme 1 — green (like empty-folder logs)
+            "background-color: #0d1a0d; color: #2ecc71; "
+            "font-family: Consolas, monospace; font-size: 11px; border-radius: 4px;",
+        ]
+        self._feed_theme_labels = ["Theme: Mono", "Theme: Green"]
+
+        self.btn_feed_theme = QPushButton(self._feed_theme_labels[0])
+        self.btn_feed_theme.setIcon(qta.icon('fa5s.palette', color='#aaaaaa'))
+        self.btn_feed_theme.setStyleSheet(
+            "QPushButton { background-color: #2d2d30; border: 1px solid #444; "
+            "border-radius: 10px; padding: 2px 10px; font-size: 11px; color: #aaaaaa; }"
+            "QPushButton:hover { background-color: #3a3a3a; }"
+        )
+        self.btn_feed_theme.setFixedHeight(22)
+        self.btn_feed_theme.clicked.connect(self._toggle_feed_theme)
+        feed_header_row.addWidget(self.btn_feed_theme)
+
+        feed_lay.addLayout(feed_header_row)
+
+        self.org_feed = QPlainTextEdit()
+        self.org_feed.setReadOnly(True)
+        self.org_feed.setStyleSheet(self._feed_themes[0])
+        self.org_feed.setPlaceholderText("Per-file messages will appear here during the operation…")
+        feed_lay.addWidget(self.org_feed)
+        splitter.addWidget(feed_container)
+
+        # Run history table
+        hist_container = QWidget()
+        hist_lay = QVBoxLayout(hist_container)
+        hist_lay.setContentsMargins(0, 0, 0, 0)
+        hist_lay.addWidget(QLabel("Run History:"))
+        self.org_history_table = QTableWidget()
+        self.org_history_table.setColumnCount(5)
+        self.org_history_table.setHorizontalHeaderLabels(
+            ["Destination", "Files Moved", "Size", "Duration", "Date"]
+        )
+        self.org_history_table.horizontalHeader().setSectionResizeMode(0, QHeaderView.Stretch)
+        self.org_history_table.horizontalHeader().setSectionResizeMode(1, QHeaderView.ResizeToContents)
+        self.org_history_table.horizontalHeader().setSectionResizeMode(2, QHeaderView.ResizeToContents)
+        self.org_history_table.horizontalHeader().setSectionResizeMode(3, QHeaderView.ResizeToContents)
+        self.org_history_table.horizontalHeader().setSectionResizeMode(4, QHeaderView.ResizeToContents)
+        self.org_history_table.setEditTriggers(QTableWidget.NoEditTriggers)
+        self.org_history_table.setSelectionBehavior(QTableWidget.SelectRows)
+        self.org_history_table.setAlternatingRowColors(True)
+        self.org_history_table.setStyleSheet(
+            "QTableWidget { background-color: #1e1e1e; alternate-background-color: #252526; "
+            "gridline-color: #3a3a3a; } "
+            "QHeaderView::section { background-color: #2d2d30; padding: 4px; border: none; }"
+        )
+        hist_lay.addWidget(self.org_history_table)
+        splitter.addWidget(hist_container)
+
+        splitter.setSizes([500, 420])
+        layout.addWidget(splitter, stretch=1)
+
+        # Load existing history on page creation
+        self._reload_history_table()
+        return page
+
+    # ── Folder pickers ────────────────────────────────────────────────
+
+    def pick_org_source(self):
+        path = QFileDialog.getExistingDirectory(self, "Select Source Folder", self.last_dir)
+        if path:
+            self.org_source_path = os.path.normpath(path)
+            self.last_dir = path
+            self.lbl_org_source.setText(f"Source: {path}")
+            self.lbl_org_source.setStyleSheet("color: #ffffff;")
+
+    def pick_org_dest(self):
+        path = QFileDialog.getExistingDirectory(self, "Select Destination Folder", self.last_dir)
+        if path:
+            self.org_dest_path = os.path.normpath(path)
+            self.last_dir = path
+            self.lbl_org_dest.setText(f"Destination: {path}")
+            self.lbl_org_dest.setStyleSheet("color: #ffffff;")
+
+    # ── Start / finish ────────────────────────────────────────────────
+
+    def start_organize(self):
+        if self.is_scan_running():
+            QMessageBox.warning(self, "In Progress",
+                                "Another operation is already running. Please wait for it to finish.")
+            return
+
+        if not self.org_source_path or not self.org_dest_path:
+            QMessageBox.warning(self, "Input Error",
+                                "Please select both a source and a destination folder.")
+            return
+
+        if os.path.normpath(self.org_source_path) == os.path.normpath(self.org_dest_path):
+            QMessageBox.warning(self, "Invalid Selection",
+                                "Source and destination folders must be different.")
+            return
+
+        # Safety confirmation for destructive Move action
+        reply = QMessageBox.warning(
+            self, "Confirm Move",
+            f"Files will be MOVED from:\n  {self.org_source_path}\n\n"
+            f"Into subfolders inside:\n  {self.org_dest_path}\n\n"
+            f"This cannot be easily undone. Continue?",
+            QMessageBox.Yes | QMessageBox.No
+        )
+        if reply != QMessageBox.Yes:
+            return
+
+        mode_map = ["by_year", "by_month_year", "by_extension"]
+        mode = mode_map[self.org_mode_combo.currentIndex()]
+
+        self.org_feed.clear()
+        self.btn_start_org.setEnabled(False)
+        self.btn_start_org.setText("Organizing…")
+        self.progress_frame.show()
+        self.progress_bar.setValue(0)
+        self.lbl_progress_status.setText("Counting files…")
+        self._org_start_time = time.time()
+
+        self._scan_cancelled = False
+        self.org_engine.reset_cancel()
+
+        # Wire callbacks BEFORE creating the worker
+        self.org_engine.progress_callback = None  # wired via signal below
+        self.org_engine.message_callback  = None  # wired via signal below
+
+        self.worker = WorkerThread(
+            self.org_engine.organize,
+            self.org_source_path,
+            self.org_dest_path,
+            mode,
+            "move",
+        )
+        # Route engine callbacks through Qt signals (thread-safe)
+        self.org_engine.progress_callback = self.worker.progress_signal.emit
+        self.org_engine.message_callback  = self.worker.message_signal.emit
+
+        self.worker.progress_signal.connect(self.update_progress)
+        self.worker.message_signal.connect(self._append_org_feed)
+        self.worker.finished_signal.connect(self.on_organize_done)
+        self.worker.start()
+
+    def _append_org_feed(self, msg: str):
+        """Append a per-file message to the live feed (runs on main thread)."""
+        self.org_feed.appendPlainText(msg)
+        sb = self.org_feed.verticalScrollBar()
+        sb.setValue(sb.maximum())
+
+    def _toggle_feed_theme(self):
+        """Cycle the live-feed log between Mono (gray) and Green themes."""
+        self._org_feed_theme = 1 - self._org_feed_theme   # toggle 0 ↔ 1
+        self.org_feed.setStyleSheet(self._feed_themes[self._org_feed_theme])
+        self.btn_feed_theme.setText(self._feed_theme_labels[self._org_feed_theme])
+        # Swap icon tint to match the active theme colour
+        tint = "#2ecc71" if self._org_feed_theme == 1 else "#aaaaaa"
+        self.btn_feed_theme.setIcon(qta.icon('fa5s.palette', color=tint))
+
+    def on_organize_done(self, result: dict):
+        duration_ms = int((time.time() - self._org_start_time) * 1000)
+        self.progress_frame.hide()
+        self.btn_start_org.setEnabled(True)
+        self.btn_start_org.setText("  Start Organizing")
+
+        if getattr(self, '_scan_cancelled', False):
+            self._scan_cancelled = False
+            QMessageBox.information(self, "Cancelled",
+                                    "Organize operation was cancelled by user.")
+            return
+
+        # Write to run log
+        entry = {
+            "source":        self.org_source_path,
+            "dest":          self.org_dest_path,
+            "mode":          self.org_mode_combo.currentText(),
+            "action":        "Move",
+            "files_moved":   result.get("moved", 0),
+            "files_skipped": result.get("skipped", 0),
+            "files_error":   result.get("errors", 0),
+            "size_mb":       round(result.get("size_mb", 0.0), 2),
+            "duration_ms":   duration_ms,
+            "datetime":      time.strftime("%Y-%m-%d %H:%M:%S"),
+        }
+        self.run_log.append(entry)
+        self._reload_history_table()
+
+        QMessageBox.information(
+            self, "Organize Complete",
+            f"✔ Moved:    {result.get('moved', 0)} file(s)\n"
+            f"⤳ Skipped: {result.get('skipped', 0)} (already existed)\n"
+            f"✖ Errors:  {result.get('errors', 0)}\n\n"
+            f"Total size: {result.get('size_mb', 0):.1f} MB\n"
+            f"Duration:   {format_duration(duration_ms)}"
+        )
+
+    # ── History table ─────────────────────────────────────────────────
+
+    def _reload_history_table(self):
+        """Populate the run-history QTableWidget from run_log.json."""
+        if not hasattr(self, 'org_history_table'):
+            return
+        entries = self.run_log.read_all()   # newest first
+        self.org_history_table.setRowCount(0)
+        for e in entries:
+            row = self.org_history_table.rowCount()
+            self.org_history_table.insertRow(row)
+            dest_name = os.path.basename(e.get("dest", "")) or e.get("dest", "")
+            self.org_history_table.setItem(row, 0, QTableWidgetItem(dest_name))
+            self.org_history_table.setItem(row, 1, QTableWidgetItem(str(e.get("files_moved", 0))))
+            self.org_history_table.setItem(row, 2, QTableWidgetItem(f"{e.get('size_mb', 0):.1f} MB"))
+            self.org_history_table.setItem(row, 3, QTableWidgetItem(format_duration(e.get("duration_ms", 0))))
+            self.org_history_table.setItem(row, 4, QTableWidgetItem(e.get("datetime", "")))
+
+    def clear_run_log(self):
+        reply = QMessageBox.question(
+            self, "Clear Run Log",
+            "This will permanently delete all organize run history.\n\nAre you sure?",
+            QMessageBox.Yes | QMessageBox.No
+        )
+        if reply == QMessageBox.Yes:
+            self.run_log.clear()
+            self._reload_history_table()
+            self.org_feed.clear()
+
+    # ══════════════════════════════════════════════════════════════════
+    # END — ORGANIZE FILES
+    # ══════════════════════════════════════════════════════════════════
+
     def create_source_sync_page(self):
         page = QWidget()
         layout = QVBoxLayout(page)
