@@ -238,6 +238,7 @@ class DuplicateManagerApp(QMainWindow):
         self.dest_paths = []
         self.deep_clean_paths = []
         self.empty_clean_path = ""
+        self.subfolder_path = ""
         self.last_dir = ""
         self.quarantine_dir = ""
         
@@ -260,6 +261,7 @@ class DuplicateManagerApp(QMainWindow):
             "dest_paths": [],
             "deep_clean_paths": [],
             "empty_clean_path": "",
+            "subfolder_path": "",
             "last_dir": "",
             "quarantine_dir": "",
             "scan_mode_index": 0,
@@ -283,6 +285,7 @@ class DuplicateManagerApp(QMainWindow):
                 self.quarantine_dir  = self.config["quarantine_dir"]
                 self.org_source_path = self.config.get("org_source_path", "")
                 self.org_dest_path   = self.config.get("org_dest_path", "")
+                self.subfolder_path  = self.config.get("subfolder_path", "")
             except Exception:
                 pass
 
@@ -291,6 +294,7 @@ class DuplicateManagerApp(QMainWindow):
         self.config["dest_paths"]      = self.dest_paths
         self.config["deep_clean_paths"]= self.deep_clean_paths
         self.config["empty_clean_path"]= self.empty_clean_path
+        self.config["subfolder_path"]  = self.subfolder_path
         self.config["last_dir"]        = self.last_dir
         self.config["quarantine_dir"]  = self.quarantine_dir
         self.config["org_source_path"] = self.org_source_path
@@ -345,7 +349,14 @@ class DuplicateManagerApp(QMainWindow):
         self.btn_deep.setCheckable(True)
         self.btn_deep.clicked.connect(lambda: self.switch_mode(1))
         sidebar_layout.addWidget(self.btn_deep)
-        
+
+        self.btn_subfolder = QPushButton("  Compare Subfolders")
+        self.btn_subfolder.setObjectName("SidebarButton")
+        self.btn_subfolder.setIcon(qta.icon('fa5s.layer-group', color='white'))
+        self.btn_subfolder.setCheckable(True)
+        self.btn_subfolder.clicked.connect(lambda: self.switch_mode(4))
+        sidebar_layout.addWidget(self.btn_subfolder)
+
         self.btn_empty = QPushButton("  Clean Empty Folders")
         self.btn_empty.setObjectName("SidebarButton")
         self.btn_empty.setIcon(qta.icon('fa5s.folder-minus', color='white'))
@@ -426,6 +437,7 @@ class DuplicateManagerApp(QMainWindow):
         self.content_stack.addWidget(self.create_deep_clean_page())    # index 1
         self.content_stack.addWidget(self.create_empty_clean_page())   # index 2
         self.content_stack.addWidget(self.create_organize_page())      # index 3
+        self.content_stack.addWidget(self.create_subfolder_compare_page())  # index 4
         
         main_content_layout = QVBoxLayout()
         main_content_layout.setContentsMargins(0, 0, 0, 0)
@@ -468,6 +480,9 @@ class DuplicateManagerApp(QMainWindow):
         if self.empty_clean_path:
             self.lbl_empty.setText(f"Target: {self.empty_clean_path}")
             self.lbl_empty.setStyleSheet("color: #ffffff;")
+        if self.subfolder_path:
+            self.lbl_subfolder_root.setText(f"Folder: {self.subfolder_path}")
+            self.lbl_subfolder_root.setStyleSheet("color: #ffffff;")
             
         self.sync_mode_combo.blockSignals(True)
         self.sync_mode_combo.setCurrentIndex(self.config.get("scan_mode_index", 0))
@@ -561,6 +576,7 @@ class DuplicateManagerApp(QMainWindow):
         self.btn_deep.setChecked(index == 1)
         self.btn_empty.setChecked(index == 2)
         self.btn_organize.setChecked(index == 3)
+        self.btn_subfolder.setChecked(index == 4)
 
     def cancel_scan(self):
         self.engine.cancel()      # duplicate engine
@@ -1036,10 +1052,18 @@ class DuplicateManagerApp(QMainWindow):
         btn_bk_sho = QPushButton(" Keep Shortest")
         btn_bk_sho.setIcon(qta.icon('fa5s.compress-alt', color='white'))
         btn_bk_sho.clicked.connect(lambda: self.bulk_smart_delete_sync("shortest_name"))
+        btn_bk_same_name_size = QPushButton(" Same Name & Size")
+        btn_bk_same_name_size.setIcon(qta.icon('fa5s.equals', color='white'))
+        btn_bk_same_name_size.setObjectName("DangerButton")
+        btn_bk_same_name_size.setStyleSheet("background-color: #7b2fbe;")
+        btn_bk_same_name_size.setToolTip("Bulk delete destination files where both filename AND file size match the source (keeps source)")
+        btn_bk_same_name_size.clicked.connect(self.bulk_delete_same_name_size_sync)
+        self.btn_bk_same_name_size = btn_bk_same_name_size
         bulk_lay.addWidget(btn_bk_new)
         bulk_lay.addWidget(btn_bk_old)
         bulk_lay.addWidget(btn_bk_lar)
         bulk_lay.addWidget(btn_bk_sho)
+        bulk_lay.addWidget(btn_bk_same_name_size)
         bulk_lay.addStretch()
         layout.addWidget(self.sync_bulk_frame)
         
@@ -1323,61 +1347,96 @@ class DuplicateManagerApp(QMainWindow):
             self.sync_bulk_frame.hide()
         else:
             self.sync_bulk_frame.show()
+            import datetime
+            # Track pairs that share both name and size for the purple bulk button
+            self._same_name_size_pairs = []
             for src_path, dest_path in dups:
                 card = QFrame()
                 card.setObjectName("Card")
                 main_card_layout = QVBoxLayout(card)
                 main_card_layout.setContentsMargins(15, 10, 15, 10)
                 main_card_layout.setSpacing(10)
-                
+
+                # ── Determine size equality ─────────────────────────────
+                try:
+                    src_bytes  = os.path.getsize(src_path)
+                    dest_bytes = os.path.getsize(dest_path)
+                    same_size  = (src_bytes == dest_bytes)
+                    src_size   = format_size(src_bytes)
+                    dest_size  = format_size(dest_bytes)
+                    src_mtime  = datetime.datetime.fromtimestamp(os.path.getmtime(src_path)).strftime('%Y-%m-%d %H:%M')
+                    dest_mtime = datetime.datetime.fromtimestamp(os.path.getmtime(dest_path)).strftime('%Y-%m-%d %H:%M')
+                except Exception:
+                    same_size  = False
+                    src_size   = dest_size  = "Unknown"
+                    src_mtime  = dest_mtime = "Unknown"
+
+                # Check same name too (for the bulk button tracking)
+                src_name  = os.path.basename(src_path)
+                dest_name = os.path.basename(dest_path)
+                if same_size and src_name == dest_name:
+                    self._same_name_size_pairs.append((src_path, dest_path))
+
                 header = QFrame()
                 header.setObjectName("CardHeader")
                 header_layout = QHBoxLayout(header)
                 header_layout.setContentsMargins(0, 0, 0, 0)
-                
+
                 thumb = self.create_thumbnail(src_path, 40)
                 header_layout.addWidget(thumb)
-                
+
+                # ── Same-size badge ─────────────────────────────────────
+                if same_size:
+                    badge = QLabel()
+                    badge.setPixmap(qta.icon('fa5s.equals', color='#f0c040').pixmap(16, 16))
+                    badge.setToolTip("Both files have the same size")
+                    badge.setStyleSheet(
+                        "background-color: #3a2e00; border: 1px solid #f0c040; "
+                        "border-radius: 4px; padding: 2px 5px;"
+                    )
+                    badge.setFixedHeight(22)
+                    # Also add a text label next to it
+                    badge_text = QLabel("Same Size")
+                    badge_text.setStyleSheet(
+                        "color: #f0c040; font-size: 11px; font-weight: bold; "
+                        "background-color: #3a2e00; border: 1px solid #f0c040; "
+                        "border-radius: 4px; padding: 2px 6px;"
+                    )
+                    badge_text.setFixedHeight(22)
+                    header_layout.addWidget(badge)
+                    header_layout.addWidget(badge_text)
+
                 btn_keep_newest = QPushButton(" Newest")
                 btn_keep_newest.setIcon(qta.icon('fa5s.calendar-plus', color='white'))
                 btn_keep_newest.clicked.connect(lambda checked=False, g=[src_path, dest_path], c=card: self.smart_delete(g, "newest", c))
-                
+
                 btn_keep_oldest = QPushButton(" Oldest")
                 btn_keep_oldest.setIcon(qta.icon('fa5s.calendar-minus', color='white'))
                 btn_keep_oldest.clicked.connect(lambda checked=False, g=[src_path, dest_path], c=card: self.smart_delete(g, "oldest", c))
-                
+
                 btn_keep_largest = QPushButton(" Largest")
                 btn_keep_largest.setIcon(qta.icon('fa5s.expand', color='white'))
                 btn_keep_largest.clicked.connect(lambda checked=False, g=[src_path, dest_path], c=card: self.smart_delete(g, "largest", c))
-                
+
                 btn_keep_shortest = QPushButton(" Shortest")
                 btn_keep_shortest.setIcon(qta.icon('fa5s.compress-alt', color='white'))
                 btn_keep_shortest.clicked.connect(lambda checked=False, g=[src_path, dest_path], c=card: self.smart_delete(g, "shortest_name", c))
-                
+
                 header_layout.addStretch()
                 header_layout.addWidget(btn_keep_newest)
                 header_layout.addWidget(btn_keep_oldest)
                 header_layout.addWidget(btn_keep_largest)
                 header_layout.addWidget(btn_keep_shortest)
-                
+
                 main_card_layout.addWidget(header)
-                
-                import datetime
-                
-                # Source Row
+
+                # ── Source Row ─────────────────────────────────────────
                 src_row = QHBoxLayout()
-                try:
-                    src_size = format_size(os.path.getsize(src_path))
-                    src_mtime = datetime.datetime.fromtimestamp(os.path.getmtime(src_path)).strftime('%Y-%m-%d %H:%M')
-                except Exception:
-                    src_size = "Unknown"
-                    src_mtime = "Unknown"
-                    
                 lbl_src = QLabel(f"<b>Source:</b> {src_path}<br><span style='color:#aaaaaa; font-size:11px;'>Size: {src_size} | Modified: {src_mtime}</span>")
                 lbl_src.setWordWrap(True)
                 lbl_src.setStyleSheet("font-size: 13px;")
                 src_row.addWidget(lbl_src, stretch=1)
-                
+
                 btn_preview_src = QPushButton()
                 btn_preview_src.setObjectName("PrimaryButton")
                 btn_preview_src.setStyleSheet("background-color: #d15000;")
@@ -1385,40 +1444,32 @@ class DuplicateManagerApp(QMainWindow):
                 btn_preview_src.setIcon(qta.icon('fa5s.eye', color='white'))
                 btn_preview_src.setToolTip("Preview Source File")
                 btn_preview_src.clicked.connect(lambda checked=False, p=src_path: os.startfile(p))
-                
+
                 btn_del_src = QPushButton()
                 btn_del_src.setObjectName("DangerButton")
                 btn_del_src.setFixedSize(30, 30)
                 btn_del_src.setIcon(qta.icon('fa5s.trash-alt', color='white'))
-                btn_del_src.setToolTip(f"Cleanup Source")
+                btn_del_src.setToolTip("Cleanup Source")
                 btn_del_src.clicked.connect(lambda checked=False, p=src_path, c=card: self.delete_file(p, c))
-                
+
                 src_row.addWidget(btn_preview_src)
                 src_row.addWidget(btn_del_src)
-                
                 main_card_layout.addLayout(src_row)
-                
-                # Dest Row
+
+                # ── Dest Row ───────────────────────────────────────────
                 dest_row = QHBoxLayout()
-                try:
-                    dest_size = format_size(os.path.getsize(dest_path))
-                    dest_mtime = datetime.datetime.fromtimestamp(os.path.getmtime(dest_path)).strftime('%Y-%m-%d %H:%M')
-                except Exception:
-                    dest_size = "Unknown"
-                    dest_mtime = "Unknown"
-                    
                 lbl_dest = QLabel(f"<b>Dest:</b> {dest_path}<br><span style='color:#aaaaaa; font-size:11px;'>Size: {dest_size} | Modified: {dest_mtime}</span>")
                 lbl_dest.setWordWrap(True)
                 lbl_dest.setStyleSheet("font-size: 13px;")
                 dest_row.addWidget(lbl_dest, stretch=1)
-                
+
                 btn_preview_dest = QPushButton()
                 btn_preview_dest.setObjectName("PrimaryButton")
                 btn_preview_dest.setFixedSize(30, 30)
                 btn_preview_dest.setIcon(qta.icon('fa5s.eye', color='white'))
                 btn_preview_dest.setToolTip("Preview Destination File")
                 btn_preview_dest.clicked.connect(lambda checked=False, p=dest_path: os.startfile(p))
-                
+
                 btn_del_dest = QPushButton()
                 btn_del_dest.setObjectName("DangerButton")
                 btn_del_dest.setStyleSheet("background-color: #d15000;")
@@ -1426,14 +1477,17 @@ class DuplicateManagerApp(QMainWindow):
                 btn_del_dest.setIcon(qta.icon('fa5s.trash-alt', color='white'))
                 btn_del_dest.setToolTip("Cleanup Destination")
                 btn_del_dest.clicked.connect(lambda checked=False, p=dest_path, c=card: self.delete_file(p, c))
-                
+
                 dest_row.addWidget(btn_preview_dest)
                 dest_row.addWidget(btn_del_dest)
-                
                 main_card_layout.addLayout(dest_row)
-                
+
                 self.sync_results_layout.addWidget(card)
-                
+
+            # Show / hide the purple bulk button depending on matches found
+            has_same = bool(getattr(self, '_same_name_size_pairs', []))
+            self.btn_bk_same_name_size.setVisible(has_same)
+
         self.sync_results_layout.addStretch()
         
     def start_deep_scan(self):
@@ -1740,16 +1794,53 @@ class DuplicateManagerApp(QMainWindow):
         if not hasattr(self, 'sync_results_data') or not self.sync_results_data: return
         action, qdir = self.get_cleanup_action()
         if not action: return
-        
+
         success_count = 0
         for src, dest in self.sync_results_data:
             if self.execute_smart_rule([src, dest], criteria):
                 success_count += 1
-                
+
         QMessageBox.information(self, "Bulk Clean Complete", f"Successfully cleaned {success_count} out of {len(self.sync_results_data)} pairs.")
         self.clear_layout(self.sync_results_layout)
         self.sync_results_layout.addStretch()
         self.sync_results_data = []
+        self._same_name_size_pairs = []
+        self.btn_export_sync.setEnabled(False)
+        self.sync_bulk_frame.hide()
+
+    def bulk_delete_same_name_size_sync(self):
+        """Delete the destination file for every pair that shares both filename and byte size."""
+        pairs = getattr(self, '_same_name_size_pairs', [])
+        if not pairs:
+            QMessageBox.information(self, "Nothing to do", "No pairs with matching name AND size were found.")
+            return
+
+        action, qdir = self.get_cleanup_action()
+        if not action:
+            return
+
+        reply = QMessageBox.question(
+            self, "Confirm Bulk Delete",
+            f"{len(pairs)} destination file(s) share both the same name and same size as the source.\n\n"
+            f"This will DELETE the destination copy and keep the source.\n\nContinue?",
+            QMessageBox.Yes | QMessageBox.No
+        )
+        if reply != QMessageBox.Yes:
+            return
+
+        success_count = 0
+        for src_path, dest_path in pairs:
+            if safe_delete(dest_path, action, qdir):
+                success_count += 1
+
+        QMessageBox.information(
+            self, "Done",
+            f"Deleted {success_count} of {len(pairs)} destination file(s) that matched by name and size."
+        )
+        self.clear_layout(self.sync_results_layout)
+        self.sync_results_layout.addStretch()
+        self.sync_results_data = []
+        self._same_name_size_pairs = []
         self.btn_export_sync.setEnabled(False)
         self.sync_bulk_frame.hide()
 
@@ -1769,6 +1860,432 @@ class DuplicateManagerApp(QMainWindow):
         self.deep_results_data = []
         self.btn_export_deep.setEnabled(False)
         self.deep_bulk_frame.hide()
+
+    # ══════════════════════════════════════════════════════════════════
+    # COMPARE SUBFOLDERS — page, picker, engine wiring, display
+    # ══════════════════════════════════════════════════════════════════
+
+    def create_subfolder_compare_page(self):
+        page = QWidget()
+        layout = QVBoxLayout(page)
+        layout.setContentsMargins(40, 40, 40, 40)
+        layout.setSpacing(20)
+
+        title = QLabel("Compare Subfolders")
+        title.setObjectName("Title")
+        desc = QLabel(
+            "Pick a parent folder. The tool scans all its immediate subfolders and "
+            "reports files that are duplicated across two or more of them."
+        )
+        desc.setObjectName("Subtitle")
+        desc.setWordWrap(True)
+        layout.addWidget(title)
+        layout.addWidget(desc)
+
+        # Folder picker row
+        folder_frame = QFrame()
+        folder_lay = QHBoxLayout(folder_frame)
+        folder_lay.setContentsMargins(0, 0, 0, 0)
+        btn_pick_sf = QPushButton("Select Parent Folder")
+        btn_pick_sf.setIcon(qta.icon('fa5s.folder-open', color='white'))
+        btn_pick_sf.clicked.connect(self.pick_subfolder_root)
+        self.lbl_subfolder_root = QLabel("Folder: Not Selected")
+        self.lbl_subfolder_root.setStyleSheet("font-style: italic; color: #aaaaaa;")
+        folder_lay.addWidget(btn_pick_sf)
+        folder_lay.addWidget(self.lbl_subfolder_root, stretch=1)
+        layout.addWidget(folder_frame)
+
+        # Subfolder count info label
+        self.lbl_subfolder_info = QLabel("")
+        self.lbl_subfolder_info.setStyleSheet("color: #aaaaaa; font-size: 12px;")
+        layout.addWidget(self.lbl_subfolder_info)
+
+        # Scan Mode & Filter row
+        mode_layout = QHBoxLayout()
+        mode_layout.addWidget(QLabel("Scan Mode:"))
+        self.subfolder_mode_combo = QComboBox()
+        self.subfolder_mode_combo.addItems([
+            "Exact Match", "Filename Match",
+            "Visual Match (aHash - Fast)", "Visual Match (dHash - Accurate)",
+            "Visual Match (pHash - High Accuracy)", "Visual Match (Strict - Screenshots)",
+        ])
+        self.subfolder_mode_combo.setStyleSheet("padding: 5px; background-color: #333; color: white;")
+        self.subfolder_mode_combo.currentIndexChanged.connect(self.show_visual_warning)
+        mode_layout.addWidget(self.subfolder_mode_combo)
+
+        mode_layout.addSpacing(20)
+        mode_layout.addWidget(QLabel("File Type:"))
+        self.subfolder_filter_combo = QComboBox()
+        self.subfolder_filter_combo.addItems(["All Files", "Images Only", "Videos Only", "Documents Only"])
+        self.subfolder_filter_combo.setStyleSheet("padding: 5px; background-color: #333; color: white;")
+        mode_layout.addWidget(self.subfolder_filter_combo)
+        mode_layout.addStretch()
+        layout.addLayout(mode_layout)
+
+        # Action buttons
+        btn_lay = QHBoxLayout()
+        self.btn_start_subfolder = QPushButton("Start Scan")
+        self.btn_start_subfolder.setObjectName("PrimaryButton")
+        self.btn_start_subfolder.setStyleSheet("background-color: #2e8b57;")
+        self.btn_start_subfolder.setIcon(qta.icon('fa5s.play', color='white'))
+        self.btn_start_subfolder.clicked.connect(self.start_subfolder_scan)
+
+        self.btn_export_subfolder = QPushButton("Export to CSV")
+        self.btn_export_subfolder.setIcon(qta.icon('fa5s.file-csv', color='white'))
+        self.btn_export_subfolder.clicked.connect(self.export_csv_subfolder)
+        self.btn_export_subfolder.setEnabled(False)
+
+        btn_lay.addWidget(self.btn_start_subfolder)
+        btn_lay.addWidget(self.btn_export_subfolder)
+        btn_lay.addStretch()
+        layout.addLayout(btn_lay)
+
+        layout.addWidget(QLabel("Results:"))
+
+        # Bulk action bar
+        self.sf_bulk_frame = QFrame()
+        self.sf_bulk_frame.hide()
+        sf_bulk_lay = QHBoxLayout(self.sf_bulk_frame)
+        sf_bulk_lay.setContentsMargins(0, 0, 0, 0)
+        sf_bulk_lay.addWidget(QLabel("Bulk Action:"))
+        btn_sfbk_new = QPushButton(" Keep Newest")
+        btn_sfbk_new.setIcon(qta.icon('fa5s.calendar-plus', color='white'))
+        btn_sfbk_new.clicked.connect(lambda: self.bulk_smart_delete_subfolder("newest"))
+        btn_sfbk_old = QPushButton(" Keep Oldest")
+        btn_sfbk_old.setIcon(qta.icon('fa5s.calendar-minus', color='white'))
+        btn_sfbk_old.clicked.connect(lambda: self.bulk_smart_delete_subfolder("oldest"))
+        btn_sfbk_lar = QPushButton(" Keep Largest")
+        btn_sfbk_lar.setIcon(qta.icon('fa5s.expand', color='white'))
+        btn_sfbk_lar.clicked.connect(lambda: self.bulk_smart_delete_subfolder("largest"))
+        btn_sfbk_sho = QPushButton(" Keep Shortest")
+        btn_sfbk_sho.setIcon(qta.icon('fa5s.compress-alt', color='white'))
+        btn_sfbk_sho.clicked.connect(lambda: self.bulk_smart_delete_subfolder("shortest_name"))
+        sf_bulk_lay.addWidget(btn_sfbk_new)
+        sf_bulk_lay.addWidget(btn_sfbk_old)
+        sf_bulk_lay.addWidget(btn_sfbk_lar)
+        sf_bulk_lay.addWidget(btn_sfbk_sho)
+        sf_bulk_lay.addStretch()
+        layout.addWidget(self.sf_bulk_frame)
+
+        # Scroll area
+        self.subfolder_results_layout = QVBoxLayout()
+        self.subfolder_results_layout.setSpacing(15)
+        self.subfolder_results_layout.addStretch()
+        sf_results_container = QWidget()
+        sf_results_container.setLayout(self.subfolder_results_layout)
+        self.sf_scroll = QScrollArea()
+        self.sf_scroll.setWidgetResizable(True)
+        self.sf_scroll.setWidget(sf_results_container)
+        layout.addWidget(self.sf_scroll, stretch=2)
+
+        return page
+
+    # ── Picker ────────────────────────────────────────────────────────
+
+    def pick_subfolder_root(self):
+        path = QFileDialog.getExistingDirectory(self, "Select Parent Folder", self.last_dir)
+        if not path:
+            return
+        path = os.path.normpath(path)
+        self.last_dir = path
+        self.subfolder_path = path
+        self.lbl_subfolder_root.setText(f"Folder: {path}")
+        self.lbl_subfolder_root.setStyleSheet("color: #ffffff;")
+        try:
+            subs = [d for d in os.listdir(path) if os.path.isdir(os.path.join(path, d))]
+            n = len(subs)
+            if n >= 2:
+                self.lbl_subfolder_info.setText(f"↳  {n} immediate subfolders detected — ready to scan.")
+                self.lbl_subfolder_info.setStyleSheet("color: #2ecc71; font-size: 12px;")
+            elif n == 1:
+                self.lbl_subfolder_info.setText("⚠  Only 1 subfolder found — need at least 2 to compare.")
+                self.lbl_subfolder_info.setStyleSheet("color: #e67e22; font-size: 12px;")
+            else:
+                self.lbl_subfolder_info.setText("⚠  No subfolders found inside this folder.")
+                self.lbl_subfolder_info.setStyleSheet("color: #e74c3c; font-size: 12px;")
+        except OSError:
+            self.lbl_subfolder_info.setText("Could not read folder contents.")
+            self.lbl_subfolder_info.setStyleSheet("color: #e74c3c; font-size: 12px;")
+
+    # ── Start / finish ────────────────────────────────────────────────
+
+    def start_subfolder_scan(self):
+        if self.is_scan_running():
+            QMessageBox.warning(self, "Scan in Progress",
+                                "A scan is already running. Please wait for it to finish.")
+            return
+        if not self.subfolder_path:
+            QMessageBox.warning(self, "Input Error", "Please select a parent folder!")
+            return
+
+        self.btn_start_subfolder.setEnabled(False)
+        self.btn_start_subfolder.setText("Scanning...")
+        self.btn_export_subfolder.setEnabled(False)
+        self.btn_subfolder.setIcon(
+            qta.icon('fa5s.layer-group', color='white', animation=SweepAnimation(self.btn_subfolder))
+        )
+        self.clear_layout(self.subfolder_results_layout)
+        self.subfolder_results_layout.addStretch()
+
+        self.progress_frame.show()
+        self.progress_bar.setValue(0)
+        self.lbl_progress_status.setText("Initializing...")
+
+        mode_text = self.subfolder_mode_combo.currentText()
+        scan_mode = "exact"
+        if mode_text == "Filename Match":                          scan_mode = "filename"
+        elif mode_text == "Visual Match (aHash - Fast)":          scan_mode = "visual_ahash"
+        elif mode_text == "Visual Match (dHash - Accurate)":      scan_mode = "visual_dhash"
+        elif mode_text == "Visual Match (pHash - High Accuracy)": scan_mode = "visual_phash"
+        elif mode_text == "Visual Match (Strict - Screenshots)":  scan_mode = "visual_strict_phash"
+
+        filters = self.get_file_extensions_from_filter(self.subfolder_filter_combo)
+
+        self._scan_cancelled = False
+        self.engine.reset_cancel()
+        self.worker = WorkerThread(self._run_subfolder_scan_logic, scan_mode, filters)
+        self.engine.progress_callback = self.worker.progress_signal.emit
+        self.worker.progress_signal.connect(self.update_progress)
+        self.worker.finished_signal.connect(self.display_subfolder_results)
+        self.worker.start()
+
+    def _run_subfolder_scan_logic(self, scan_mode, filters):
+        """Scan every immediate subfolder and return groups duplicated across ≥2 of them."""
+        ignore = ['windows', '$recycle.bin', 'program files']
+        try:
+            subfolders = sorted([
+                os.path.join(self.subfolder_path, d)
+                for d in os.listdir(self.subfolder_path)
+                if os.path.isdir(os.path.join(self.subfolder_path, d))
+                and d.lower() not in ignore
+            ])
+        except OSError:
+            return []
+
+        if len(subfolders) < 2:
+            return []
+
+        group_map = self.engine.scan_folders(
+            subfolders,
+            ignore_list=ignore,
+            scan_mode=scan_mode,
+            allowed_extensions=filters
+        )
+        all_groups = self.engine.find_duplicates(group_map, scan_mode=scan_mode)
+
+        # Keep only groups whose files span at least 2 different immediate subfolders
+        cross_groups = []
+        norm_subs = [os.path.normpath(s) for s in subfolders]
+        for group in all_groups:
+            origins = set()
+            for f in group:
+                nf = os.path.normpath(f)
+                for ns in norm_subs:
+                    if nf.startswith(ns + os.sep) or nf == ns:
+                        origins.add(ns)
+                        break
+            if len(origins) >= 2:
+                cross_groups.append(group)
+
+        return cross_groups
+
+    # ── Helpers ───────────────────────────────────────────────────────
+
+    def _get_immediate_subfolder_name(self, file_path):
+        """Return the name of the immediate child folder of subfolder_path that contains file_path."""
+        try:
+            rel = os.path.relpath(file_path, self.subfolder_path)
+            parts = rel.split(os.sep)
+            return parts[0] if parts else "?"
+        except ValueError:
+            return "?"
+
+    @staticmethod
+    def _subfolder_badge_color(sf_name):
+        palette = ['#2e86c1', '#17a589', '#7d3c98', '#c0392b', '#27ae60', '#e67e22', '#2c3e50', '#d4ac0d']
+        return palette[hash(sf_name) % len(palette)]
+
+    # ── Display ───────────────────────────────────────────────────────
+
+    def display_subfolder_results(self, groups):
+        import datetime
+
+        self.progress_frame.hide()
+        self.btn_start_subfolder.setEnabled(True)
+        self.btn_start_subfolder.setText("Start Scan")
+        self.btn_subfolder.setIcon(qta.icon('fa5s.layer-group', color='white'))
+
+        if getattr(self, '_scan_cancelled', False):
+            self._scan_cancelled = False
+            QMessageBox.information(self, "Scan Cancelled", "The scan was cancelled successfully.")
+            return
+
+        self.subfolder_results_data = groups
+        self.btn_export_subfolder.setEnabled(bool(groups))
+
+        self.subfolder_results_layout.takeAt(self.subfolder_results_layout.count() - 1)
+
+        if not groups:
+            lbl = QLabel("No cross-subfolder duplicates found.")
+            lbl.setAlignment(Qt.AlignCenter)
+            self.subfolder_results_layout.addWidget(lbl)
+            self.sf_bulk_frame.hide()
+        else:
+            self.sf_bulk_frame.show()
+            for group in groups:
+                card = QFrame()
+                card.setObjectName("Card")
+                card_layout = QVBoxLayout(card)
+                card_layout.setContentsMargins(0, 0, 0, 0)
+                card_layout.setSpacing(0)
+
+                # Card header with filename + smart-rule buttons
+                header = QFrame()
+                header.setObjectName("CardHeader")
+                hdr_lay = QHBoxLayout(header)
+                hdr_lay.setContentsMargins(15, 10, 15, 10)
+
+                thumb = self.create_thumbnail(group[0], 40)
+                hdr_lay.addWidget(thumb)
+
+                lbl_name = QLabel(f"Group: {os.path.basename(group[0])}")
+                lbl_name.setStyleSheet("font-weight: bold; font-size: 14px;")
+
+                btn_sf_new = QPushButton(" Newest")
+                btn_sf_new.setIcon(qta.icon('fa5s.calendar-plus', color='white'))
+                btn_sf_new.clicked.connect(
+                    lambda checked=False, g=group, c=card: self.smart_delete(g, "newest", c))
+
+                btn_sf_old = QPushButton(" Oldest")
+                btn_sf_old.setIcon(qta.icon('fa5s.calendar-minus', color='white'))
+                btn_sf_old.clicked.connect(
+                    lambda checked=False, g=group, c=card: self.smart_delete(g, "oldest", c))
+
+                btn_sf_lar = QPushButton(" Largest")
+                btn_sf_lar.setIcon(qta.icon('fa5s.expand', color='white'))
+                btn_sf_lar.clicked.connect(
+                    lambda checked=False, g=group, c=card: self.smart_delete(g, "largest", c))
+
+                btn_sf_sho = QPushButton(" Shortest")
+                btn_sf_sho.setIcon(qta.icon('fa5s.compress-alt', color='white'))
+                btn_sf_sho.clicked.connect(
+                    lambda checked=False, g=group, c=card: self.smart_delete(g, "shortest_name", c))
+
+                hdr_lay.addWidget(lbl_name, stretch=1)
+                hdr_lay.addWidget(btn_sf_new)
+                hdr_lay.addWidget(btn_sf_old)
+                hdr_lay.addWidget(btn_sf_lar)
+                hdr_lay.addWidget(btn_sf_sho)
+                card_layout.addWidget(header)
+
+                # File rows with colored subfolder badge
+                items_frame = QFrame()
+                items_layout = QVBoxLayout(items_frame)
+                items_layout.setContentsMargins(15, 10, 15, 10)
+
+                for path in group:
+                    sf_name = self._get_immediate_subfolder_name(path)
+                    color   = self._subfolder_badge_color(sf_name)
+
+                    row = QWidget()
+                    row_lay = QHBoxLayout(row)
+                    row_lay.setContentsMargins(0, 4, 0, 4)
+
+                    # Colored subfolder chip
+                    chip = QLabel(sf_name)
+                    chip.setStyleSheet(
+                        f"color: white; background-color: {color}; border-radius: 4px; "
+                        f"padding: 2px 7px; font-size: 11px; font-weight: bold;"
+                    )
+                    chip.setFixedHeight(20)
+                    chip.setToolTip(f"Located inside subfolder: {sf_name}")
+
+                    try:
+                        f_size  = format_size(os.path.getsize(path))
+                        f_mtime = datetime.datetime.fromtimestamp(
+                            os.path.getmtime(path)).strftime('%Y-%m-%d %H:%M')
+                    except Exception:
+                        f_size  = "Unknown"
+                        f_mtime = "Unknown"
+
+                    lbl_path = QLabel(
+                        f"<b>{path}</b><br>"
+                        f"<span style='color:#aaaaaa; font-size:11px;'>Size: {f_size} | Modified: {f_mtime}</span>"
+                    )
+                    lbl_path.setWordWrap(True)
+                    lbl_path.setStyleSheet("font-size: 12px; color: #dddddd;")
+
+                    btn_preview = QPushButton()
+                    btn_preview.setObjectName("PrimaryButton")
+                    btn_preview.setFixedSize(30, 30)
+                    btn_preview.setIcon(qta.icon('fa5s.eye', color='white'))
+                    btn_preview.setToolTip("Open file")
+                    btn_preview.clicked.connect(lambda checked=False, p=path: os.startfile(p))
+
+                    btn_del = QPushButton()
+                    btn_del.setObjectName("DangerButton")
+                    btn_del.setFixedSize(30, 30)
+                    btn_del.setIcon(qta.icon('fa5s.times', color='white'))
+                    btn_del.setToolTip("Delete this copy")
+                    btn_del.clicked.connect(
+                        lambda checked=False, p=path, r=row, l=items_layout, c=card:
+                            self.delete_deep_file(p, r, l, c))
+
+                    row_lay.addWidget(chip)
+                    row_lay.addSpacing(8)
+                    row_lay.addWidget(lbl_path, stretch=1)
+                    row_lay.addWidget(btn_preview)
+                    row_lay.addWidget(btn_del)
+                    items_layout.addWidget(row)
+
+                card_layout.addWidget(items_frame)
+                self.subfolder_results_layout.addWidget(card)
+
+        self.subfolder_results_layout.addStretch()
+
+    def export_csv_subfolder(self):
+        if not hasattr(self, 'subfolder_results_data') or not self.subfolder_results_data:
+            QMessageBox.information(self, "Export", "No results to export.")
+            return
+        path, _ = QFileDialog.getSaveFileName(self, "Save CSV", "", "CSV Files (*.csv)")
+        if path:
+            try:
+                with open(path, 'w', newline='', encoding='utf-8') as f:
+                    import csv as _csv
+                    writer = _csv.writer(f)
+                    max_files = max(len(r) for r in self.subfolder_results_data)
+                    writer.writerow(["Group"] + [f"File {i+1}" for i in range(max_files)])
+                    for row in self.subfolder_results_data:
+                        padded = list(row) + [""] * (max_files - len(row))
+                        writer.writerow([os.path.basename(row[0])] + padded)
+                QMessageBox.information(self, "Success", "Exported successfully!")
+            except Exception as e:
+                QMessageBox.critical(self, "Error", str(e))
+
+    def bulk_smart_delete_subfolder(self, criteria):
+        if not hasattr(self, 'subfolder_results_data') or not self.subfolder_results_data:
+            return
+        action, qdir = self.get_cleanup_action()
+        if not action:
+            return
+
+        success_count = 0
+        for group in self.subfolder_results_data:
+            if self.execute_smart_rule(group, criteria):
+                success_count += 1
+
+        QMessageBox.information(self, "Bulk Clean Complete",
+                                f"Successfully cleaned {success_count} out of "
+                                f"{len(self.subfolder_results_data)} groups.")
+        self.clear_layout(self.subfolder_results_layout)
+        self.subfolder_results_layout.addStretch()
+        self.subfolder_results_data = []
+        self.btn_export_subfolder.setEnabled(False)
+        self.sf_bulk_frame.hide()
+
+    # ══════════════════════════════════════════════════════════════════
+    # END — COMPARE SUBFOLDERS
+    # ══════════════════════════════════════════════════════════════════
 
 if __name__ == "__main__":
     app = QApplication(sys.argv)

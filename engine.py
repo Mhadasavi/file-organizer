@@ -256,13 +256,27 @@ class DuplicateEngine:
         
         conn = sqlite3.connect(self.db_path)
         try:
-            # 1. Map source files: Hash -> Path
+            # ── Phase 1: collect + hash source files ──────────────────────
             source_group_map = self.scan_folders([source_path], ignore_list, scan_mode, allowed_extensions)
             if self._cancel_flag: return []
-            
-            total_source = sum(len(paths) for paths in source_group_map.values())
-            processed_source = 0
 
+            total_source = sum(len(paths) for paths in source_group_map.values())
+
+            # ── Phase 2: collect dest files (pre-scan for total count) ─────
+            dest_group_map = self.scan_folders(dest_paths, ignore_list, scan_mode, allowed_extensions)
+            if self._cancel_flag: return []
+
+            total_dest = 0
+            for key, paths in dest_group_map.items():
+                if scan_mode == "exact" and key not in source_group_map:
+                    continue
+                total_dest += len(paths)
+
+            # Grand total used for the unified progress bar
+            grand_total = max(total_source + total_dest, 1)
+            processed = 0
+
+            # ── Hash source files ─────────────────────────────────────────
             for key, paths in source_group_map.items():
                 if self._cancel_flag: return []
                 for path in paths:
@@ -277,35 +291,24 @@ class DuplicateEngine:
                         file_hash = self.get_visual_hash(path, algo, conn)
                     else:
                         file_hash = self.get_file_hash(path, conn=conn)
-                        
-                    processed_source += 1
+
+                    processed += 1
                     if self.progress_callback:
-                        self.progress_callback(processed_source, total_source, "Hashing Source...")
+                        self.progress_callback(processed, grand_total, "Hashing Source...")
                     if file_hash:
                         source_map[file_hash] = path
-            
-            # 2. Scan destinations and compare
-            dest_group_map = self.scan_folders(dest_paths, ignore_list, scan_mode, allowed_extensions)
-            if self._cancel_flag: return []
-            
-            total_dest = 0
-            for key, paths in dest_group_map.items():
-                if scan_mode == "exact" and key not in source_group_map:
-                    continue
-                total_dest += len(paths)
-                
-            processed_dest = 0
 
+            # ── Compare destination files against source map ───────────────
             for key, paths in dest_group_map.items():
                 if self._cancel_flag: return []
                 if scan_mode == "exact" and key not in source_group_map:
                     continue
-                    
+
                 for path in paths:
-                    # Skip if it's the same file
-                    if any(path.startswith(os.path.abspath(source_path)) for _ in [1]):
+                    # Skip if path is inside the source folder itself
+                    if path.startswith(os.path.abspath(source_path)):
                         continue
-                        
+
                     if scan_mode == "filename":
                         name, ext = os.path.splitext(os.path.basename(path))
                         name = name.lower()
@@ -317,13 +320,13 @@ class DuplicateEngine:
                         file_hash = self.get_visual_hash(path, algo, conn)
                     else:
                         file_hash = self.get_file_hash(path, conn=conn)
-                        
-                    processed_dest += 1
+
+                    processed += 1
                     if self.progress_callback:
-                        self.progress_callback(processed_dest, total_dest, "Checking Destinations...")
+                        self.progress_callback(processed, grand_total, "Checking Destinations...")
                     if file_hash and file_hash in source_map:
                         duplicates_in_dest.append((source_map[file_hash], path))
         finally:
             conn.close()
-            
+
         return duplicates_in_dest
