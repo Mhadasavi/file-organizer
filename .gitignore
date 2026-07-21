@@ -5,6 +5,7 @@
 # ── Runtime / Application data ──────────────
 app.log
 *.log
+run_log.json
 
 # SQLite hash-cache (rebuilt automatically on first run)
 cache.sqlite

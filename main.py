@@ -10,7 +10,7 @@ from PySide6.QtWidgets import (QApplication, QMainWindow, QWidget, QVBoxLayout, 
                                QScrollArea, QFrame, QSizePolicy, QSpacerItem, QProgressBar,
                                QComboBox, QPlainTextEdit, QTableWidget, QTableWidgetItem,
                                QHeaderView, QSplitter)
-from PySide6.QtCore import Qt, QThread, Signal
+from PySide6.QtCore import Qt, QThread, Signal, QTimer
 from PySide6.QtGui import QFont, QIcon, QPixmap
 
 from engine import DuplicateEngine
@@ -269,6 +269,7 @@ class DuplicateManagerApp(QMainWindow):
             "org_source_path": "",
             "org_dest_path": "",
             "org_mode_index": 0,
+            "org_date_src_index": 0,
         }
         if os.path.exists(self.config_path):
             try:
@@ -299,7 +300,8 @@ class DuplicateManagerApp(QMainWindow):
             self.config["file_type_index"]  = self.sync_filter_combo.currentIndex()
             self.config["cleanup_action_index"] = self.global_cleanup_combo.currentIndex()
         if hasattr(self, 'org_mode_combo'):
-            self.config["org_mode_index"] = self.org_mode_combo.currentIndex()
+            self.config["org_mode_index"]     = self.org_mode_combo.currentIndex()
+            self.config["org_date_src_index"] = self.org_date_src_combo.currentIndex()
             
         with open(self.config_path, 'w') as f:
             json.dump(self.config, f)
@@ -490,6 +492,9 @@ class DuplicateManagerApp(QMainWindow):
             self.lbl_org_dest.setText(f"Destination: {self.org_dest_path}")
             self.lbl_org_dest.setStyleSheet("color: #ffffff;")
         self.org_mode_combo.setCurrentIndex(self.config.get("org_mode_index", 0))
+        self.org_date_src_combo.setCurrentIndex(self.config.get("org_date_src_index", 0))
+        # Sync the enabled state based on the restored mode
+        self._on_org_mode_changed(self.org_mode_combo.currentIndex())
         
     def on_cleanup_action_changed(self, idx):
         if idx == 1:
@@ -634,6 +639,24 @@ class DuplicateManagerApp(QMainWindow):
         ])
         self.org_mode_combo.setStyleSheet("padding: 5px; background-color: #333; color: white;")
         opt_lay.addWidget(self.org_mode_combo)
+
+        opt_lay.addWidget(QLabel("Date source:"))
+        self.org_date_src_combo = QComboBox()
+        self.org_date_src_combo.addItems([
+            "Last Modified  (file system date)",
+            "From Filename  (IMG_YYYYMMDD / VID_YYYYMMDD)",
+        ])
+        self.org_date_src_combo.setStyleSheet("padding: 5px; background-color: #333; color: white;")
+        self.org_date_src_combo.setToolTip(
+            "From Filename: reads the date embedded in phone camera filenames\n"
+            "(e.g. IMG_20171007_WA0004 → 2017/October).\n"
+            "Falls back to Last Modified if no date is found in the name."
+        )
+        opt_lay.addWidget(self.org_date_src_combo)
+
+        # Disable Date Source when organising by extension (date not used)
+        self.org_mode_combo.currentIndexChanged.connect(self._on_org_mode_changed)
+
         opt_lay.addStretch()
         layout.addWidget(opt_frame)
 
@@ -751,6 +774,17 @@ class DuplicateManagerApp(QMainWindow):
             self.lbl_org_dest.setText(f"Destination: {path}")
             self.lbl_org_dest.setStyleSheet("color: #ffffff;")
 
+    def _on_org_mode_changed(self, index: int):
+        """Enable/disable the Date Source combo based on the selected organize mode."""
+        is_date_mode = (index != 2)   # index 2 = By Extension (no date needed)
+        self.org_date_src_combo.setEnabled(is_date_mode)
+        self.org_date_src_combo.setToolTip(
+            "Not applicable when organising By Extension." if not is_date_mode else
+            "From Filename: reads the date embedded in phone camera filenames\n"
+            "(e.g. IMG_20171007_WA0004 \u2192 2017/October).\n"
+            "Falls back to Last Modified if no date is found in the name."
+        )
+
     # ── Start / finish ────────────────────────────────────────────────
 
     def start_organize(self):
@@ -783,6 +817,9 @@ class DuplicateManagerApp(QMainWindow):
         mode_map = ["by_year", "by_month_year", "by_extension"]
         mode = mode_map[self.org_mode_combo.currentIndex()]
 
+        date_src_map = ["modified", "filename"]
+        date_source  = date_src_map[self.org_date_src_combo.currentIndex()]
+
         self.org_feed.clear()
         self.btn_start_org.setEnabled(False)
         self.btn_start_org.setText("Organizing…")
@@ -804,6 +841,7 @@ class DuplicateManagerApp(QMainWindow):
             self.org_dest_path,
             mode,
             "move",
+            date_source,
         )
         # Route engine callbacks through Qt signals (thread-safe)
         self.org_engine.progress_callback = self.worker.progress_signal.emit
@@ -1588,22 +1626,61 @@ class DuplicateManagerApp(QMainWindow):
 
     def delete_file(self, path, widget_to_remove):
         action, qdir = self.get_cleanup_action()
-        if not action: return
-        if safe_delete(path, action, qdir):
-            widget_to_remove.deleteLater()
-        else:
-            QMessageBox.critical(self, "Error", f"Failed to cleanup {path}")
+        if not action:
+            return
+
+        # Instant visual feedback — hide immediately so the UI never freezes
+        widget_to_remove.hide()
+
+        # Run the actual file-system operation off the main thread
+        def _do():
+            return safe_delete(path, action, qdir)
+
+        w = WorkerThread(_do)
+
+        def _done(success):
+            if success:
+                widget_to_remove.deleteLater()
+            else:
+                widget_to_remove.show()  # restore if deletion failed
+                QMessageBox.critical(self, "Error", f"Failed to cleanup {path}")
+
+        w.finished_signal.connect(_done)
+        w.start()
+        # Keep a reference so Python GC doesn't collect the thread
+        self._delete_workers = getattr(self, '_delete_workers', [])
+        self._delete_workers.append(w)
+        w.finished.connect(lambda: self._delete_workers.remove(w) if w in self._delete_workers else None)
 
     def delete_deep_file(self, path, row_widget, items_layout, card_widget):
         action, qdir = self.get_cleanup_action()
-        if not action: return
-        if safe_delete(path, action, qdir):
-            items_layout.removeWidget(row_widget)
-            row_widget.deleteLater()
-            if items_layout.count() <= 1:
-                card_widget.deleteLater()
-        else:
-            QMessageBox.critical(self, "Error", f"Failed to cleanup {path}")
+        if not action:
+            return
+
+        # Instant visual feedback
+        row_widget.hide()
+
+        def _do():
+            return safe_delete(path, action, qdir)
+
+        w = WorkerThread(_do)
+
+        def _done(success):
+            if success:
+                items_layout.removeWidget(row_widget)
+                row_widget.deleteLater()
+                # If only the stretch spacer remains, the card is empty — remove it
+                if items_layout.count() <= 1:
+                    card_widget.deleteLater()
+            else:
+                row_widget.show()
+                QMessageBox.critical(self, "Error", f"Failed to cleanup {path}")
+
+        w.finished_signal.connect(_done)
+        w.start()
+        self._delete_workers = getattr(self, '_delete_workers', [])
+        self._delete_workers.append(w)
+        w.finished.connect(lambda: self._delete_workers.remove(w) if w in self._delete_workers else None)
 
     def execute_smart_rule(self, group, criteria):
         action, qdir = self.get_cleanup_action()
@@ -1629,11 +1706,35 @@ class DuplicateManagerApp(QMainWindow):
             return False
 
     def smart_delete(self, group, criteria, card_widget):
-        if self.execute_smart_rule(group, criteria):
-            card_widget.deleteLater()
-            QMessageBox.information(self, "Smart Clean", "Cleaned group successfully.")
-        else:
-            QMessageBox.warning(self, "Partial Success", "Some files could not be processed.")
+        action, qdir = self.get_cleanup_action()
+        if not action:
+            return
+
+        # Disable the card immediately so buttons can't be double-clicked
+        card_widget.setEnabled(False)
+        card_widget.setStyleSheet(card_widget.styleSheet() + "opacity: 0.4;")
+
+        def _do():
+            return self.execute_smart_rule(group, criteria)
+
+        w = WorkerThread(_do)
+
+        def _done(success):
+            if success:
+                card_widget.hide()
+                # Defer the actual memory release to keep the layout shift smooth
+                QTimer.singleShot(50, card_widget.deleteLater)
+                QMessageBox.information(self, "Smart Clean", "Cleaned group successfully.")
+            else:
+                card_widget.setEnabled(True)
+                card_widget.setStyleSheet(card_widget.styleSheet().replace("opacity: 0.4;", ""))
+                QMessageBox.warning(self, "Partial Success", "Some files could not be processed.")
+
+        w.finished_signal.connect(_done)
+        w.start()
+        self._delete_workers = getattr(self, '_delete_workers', [])
+        self._delete_workers.append(w)
+        w.finished.connect(lambda: self._delete_workers.remove(w) if w in self._delete_workers else None)
 
     def bulk_smart_delete_sync(self, criteria):
         if not hasattr(self, 'sync_results_data') or not self.sync_results_data: return
