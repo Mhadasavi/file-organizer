@@ -1036,10 +1036,18 @@ class DuplicateManagerApp(QMainWindow):
         btn_bk_sho = QPushButton(" Keep Shortest")
         btn_bk_sho.setIcon(qta.icon('fa5s.compress-alt', color='white'))
         btn_bk_sho.clicked.connect(lambda: self.bulk_smart_delete_sync("shortest_name"))
+        btn_bk_same_name_size = QPushButton(" Same Name & Size")
+        btn_bk_same_name_size.setIcon(qta.icon('fa5s.equals', color='white'))
+        btn_bk_same_name_size.setObjectName("DangerButton")
+        btn_bk_same_name_size.setStyleSheet("background-color: #7b2fbe;")
+        btn_bk_same_name_size.setToolTip("Bulk delete destination files where both filename AND file size match the source (keeps source)")
+        btn_bk_same_name_size.clicked.connect(self.bulk_delete_same_name_size_sync)
+        self.btn_bk_same_name_size = btn_bk_same_name_size
         bulk_lay.addWidget(btn_bk_new)
         bulk_lay.addWidget(btn_bk_old)
         bulk_lay.addWidget(btn_bk_lar)
         bulk_lay.addWidget(btn_bk_sho)
+        bulk_lay.addWidget(btn_bk_same_name_size)
         bulk_lay.addStretch()
         layout.addWidget(self.sync_bulk_frame)
         
@@ -1323,61 +1331,96 @@ class DuplicateManagerApp(QMainWindow):
             self.sync_bulk_frame.hide()
         else:
             self.sync_bulk_frame.show()
+            import datetime
+            # Track pairs that share both name and size for the purple bulk button
+            self._same_name_size_pairs = []
             for src_path, dest_path in dups:
                 card = QFrame()
                 card.setObjectName("Card")
                 main_card_layout = QVBoxLayout(card)
                 main_card_layout.setContentsMargins(15, 10, 15, 10)
                 main_card_layout.setSpacing(10)
-                
+
+                # ── Determine size equality ─────────────────────────────
+                try:
+                    src_bytes  = os.path.getsize(src_path)
+                    dest_bytes = os.path.getsize(dest_path)
+                    same_size  = (src_bytes == dest_bytes)
+                    src_size   = format_size(src_bytes)
+                    dest_size  = format_size(dest_bytes)
+                    src_mtime  = datetime.datetime.fromtimestamp(os.path.getmtime(src_path)).strftime('%Y-%m-%d %H:%M')
+                    dest_mtime = datetime.datetime.fromtimestamp(os.path.getmtime(dest_path)).strftime('%Y-%m-%d %H:%M')
+                except Exception:
+                    same_size  = False
+                    src_size   = dest_size  = "Unknown"
+                    src_mtime  = dest_mtime = "Unknown"
+
+                # Check same name too (for the bulk button tracking)
+                src_name  = os.path.basename(src_path)
+                dest_name = os.path.basename(dest_path)
+                if same_size and src_name == dest_name:
+                    self._same_name_size_pairs.append((src_path, dest_path))
+
                 header = QFrame()
                 header.setObjectName("CardHeader")
                 header_layout = QHBoxLayout(header)
                 header_layout.setContentsMargins(0, 0, 0, 0)
-                
+
                 thumb = self.create_thumbnail(src_path, 40)
                 header_layout.addWidget(thumb)
-                
+
+                # ── Same-size badge ─────────────────────────────────────
+                if same_size:
+                    badge = QLabel()
+                    badge.setPixmap(qta.icon('fa5s.equals', color='#f0c040').pixmap(16, 16))
+                    badge.setToolTip("Both files have the same size")
+                    badge.setStyleSheet(
+                        "background-color: #3a2e00; border: 1px solid #f0c040; "
+                        "border-radius: 4px; padding: 2px 5px;"
+                    )
+                    badge.setFixedHeight(22)
+                    # Also add a text label next to it
+                    badge_text = QLabel("Same Size")
+                    badge_text.setStyleSheet(
+                        "color: #f0c040; font-size: 11px; font-weight: bold; "
+                        "background-color: #3a2e00; border: 1px solid #f0c040; "
+                        "border-radius: 4px; padding: 2px 6px;"
+                    )
+                    badge_text.setFixedHeight(22)
+                    header_layout.addWidget(badge)
+                    header_layout.addWidget(badge_text)
+
                 btn_keep_newest = QPushButton(" Newest")
                 btn_keep_newest.setIcon(qta.icon('fa5s.calendar-plus', color='white'))
                 btn_keep_newest.clicked.connect(lambda checked=False, g=[src_path, dest_path], c=card: self.smart_delete(g, "newest", c))
-                
+
                 btn_keep_oldest = QPushButton(" Oldest")
                 btn_keep_oldest.setIcon(qta.icon('fa5s.calendar-minus', color='white'))
                 btn_keep_oldest.clicked.connect(lambda checked=False, g=[src_path, dest_path], c=card: self.smart_delete(g, "oldest", c))
-                
+
                 btn_keep_largest = QPushButton(" Largest")
                 btn_keep_largest.setIcon(qta.icon('fa5s.expand', color='white'))
                 btn_keep_largest.clicked.connect(lambda checked=False, g=[src_path, dest_path], c=card: self.smart_delete(g, "largest", c))
-                
+
                 btn_keep_shortest = QPushButton(" Shortest")
                 btn_keep_shortest.setIcon(qta.icon('fa5s.compress-alt', color='white'))
                 btn_keep_shortest.clicked.connect(lambda checked=False, g=[src_path, dest_path], c=card: self.smart_delete(g, "shortest_name", c))
-                
+
                 header_layout.addStretch()
                 header_layout.addWidget(btn_keep_newest)
                 header_layout.addWidget(btn_keep_oldest)
                 header_layout.addWidget(btn_keep_largest)
                 header_layout.addWidget(btn_keep_shortest)
-                
+
                 main_card_layout.addWidget(header)
-                
-                import datetime
-                
-                # Source Row
+
+                # ── Source Row ─────────────────────────────────────────
                 src_row = QHBoxLayout()
-                try:
-                    src_size = format_size(os.path.getsize(src_path))
-                    src_mtime = datetime.datetime.fromtimestamp(os.path.getmtime(src_path)).strftime('%Y-%m-%d %H:%M')
-                except Exception:
-                    src_size = "Unknown"
-                    src_mtime = "Unknown"
-                    
                 lbl_src = QLabel(f"<b>Source:</b> {src_path}<br><span style='color:#aaaaaa; font-size:11px;'>Size: {src_size} | Modified: {src_mtime}</span>")
                 lbl_src.setWordWrap(True)
                 lbl_src.setStyleSheet("font-size: 13px;")
                 src_row.addWidget(lbl_src, stretch=1)
-                
+
                 btn_preview_src = QPushButton()
                 btn_preview_src.setObjectName("PrimaryButton")
                 btn_preview_src.setStyleSheet("background-color: #d15000;")
@@ -1385,40 +1428,32 @@ class DuplicateManagerApp(QMainWindow):
                 btn_preview_src.setIcon(qta.icon('fa5s.eye', color='white'))
                 btn_preview_src.setToolTip("Preview Source File")
                 btn_preview_src.clicked.connect(lambda checked=False, p=src_path: os.startfile(p))
-                
+
                 btn_del_src = QPushButton()
                 btn_del_src.setObjectName("DangerButton")
                 btn_del_src.setFixedSize(30, 30)
                 btn_del_src.setIcon(qta.icon('fa5s.trash-alt', color='white'))
-                btn_del_src.setToolTip(f"Cleanup Source")
+                btn_del_src.setToolTip("Cleanup Source")
                 btn_del_src.clicked.connect(lambda checked=False, p=src_path, c=card: self.delete_file(p, c))
-                
+
                 src_row.addWidget(btn_preview_src)
                 src_row.addWidget(btn_del_src)
-                
                 main_card_layout.addLayout(src_row)
-                
-                # Dest Row
+
+                # ── Dest Row ───────────────────────────────────────────
                 dest_row = QHBoxLayout()
-                try:
-                    dest_size = format_size(os.path.getsize(dest_path))
-                    dest_mtime = datetime.datetime.fromtimestamp(os.path.getmtime(dest_path)).strftime('%Y-%m-%d %H:%M')
-                except Exception:
-                    dest_size = "Unknown"
-                    dest_mtime = "Unknown"
-                    
                 lbl_dest = QLabel(f"<b>Dest:</b> {dest_path}<br><span style='color:#aaaaaa; font-size:11px;'>Size: {dest_size} | Modified: {dest_mtime}</span>")
                 lbl_dest.setWordWrap(True)
                 lbl_dest.setStyleSheet("font-size: 13px;")
                 dest_row.addWidget(lbl_dest, stretch=1)
-                
+
                 btn_preview_dest = QPushButton()
                 btn_preview_dest.setObjectName("PrimaryButton")
                 btn_preview_dest.setFixedSize(30, 30)
                 btn_preview_dest.setIcon(qta.icon('fa5s.eye', color='white'))
                 btn_preview_dest.setToolTip("Preview Destination File")
                 btn_preview_dest.clicked.connect(lambda checked=False, p=dest_path: os.startfile(p))
-                
+
                 btn_del_dest = QPushButton()
                 btn_del_dest.setObjectName("DangerButton")
                 btn_del_dest.setStyleSheet("background-color: #d15000;")
@@ -1426,14 +1461,17 @@ class DuplicateManagerApp(QMainWindow):
                 btn_del_dest.setIcon(qta.icon('fa5s.trash-alt', color='white'))
                 btn_del_dest.setToolTip("Cleanup Destination")
                 btn_del_dest.clicked.connect(lambda checked=False, p=dest_path, c=card: self.delete_file(p, c))
-                
+
                 dest_row.addWidget(btn_preview_dest)
                 dest_row.addWidget(btn_del_dest)
-                
                 main_card_layout.addLayout(dest_row)
-                
+
                 self.sync_results_layout.addWidget(card)
-                
+
+            # Show / hide the purple bulk button depending on matches found
+            has_same = bool(getattr(self, '_same_name_size_pairs', []))
+            self.btn_bk_same_name_size.setVisible(has_same)
+
         self.sync_results_layout.addStretch()
         
     def start_deep_scan(self):
@@ -1740,16 +1778,53 @@ class DuplicateManagerApp(QMainWindow):
         if not hasattr(self, 'sync_results_data') or not self.sync_results_data: return
         action, qdir = self.get_cleanup_action()
         if not action: return
-        
+
         success_count = 0
         for src, dest in self.sync_results_data:
             if self.execute_smart_rule([src, dest], criteria):
                 success_count += 1
-                
+
         QMessageBox.information(self, "Bulk Clean Complete", f"Successfully cleaned {success_count} out of {len(self.sync_results_data)} pairs.")
         self.clear_layout(self.sync_results_layout)
         self.sync_results_layout.addStretch()
         self.sync_results_data = []
+        self._same_name_size_pairs = []
+        self.btn_export_sync.setEnabled(False)
+        self.sync_bulk_frame.hide()
+
+    def bulk_delete_same_name_size_sync(self):
+        """Delete the destination file for every pair that shares both filename and byte size."""
+        pairs = getattr(self, '_same_name_size_pairs', [])
+        if not pairs:
+            QMessageBox.information(self, "Nothing to do", "No pairs with matching name AND size were found.")
+            return
+
+        action, qdir = self.get_cleanup_action()
+        if not action:
+            return
+
+        reply = QMessageBox.question(
+            self, "Confirm Bulk Delete",
+            f"{len(pairs)} destination file(s) share both the same name and same size as the source.\n\n"
+            f"This will DELETE the destination copy and keep the source.\n\nContinue?",
+            QMessageBox.Yes | QMessageBox.No
+        )
+        if reply != QMessageBox.Yes:
+            return
+
+        success_count = 0
+        for src_path, dest_path in pairs:
+            if safe_delete(dest_path, action, qdir):
+                success_count += 1
+
+        QMessageBox.information(
+            self, "Done",
+            f"Deleted {success_count} of {len(pairs)} destination file(s) that matched by name and size."
+        )
+        self.clear_layout(self.sync_results_layout)
+        self.sync_results_layout.addStretch()
+        self.sync_results_data = []
+        self._same_name_size_pairs = []
         self.btn_export_sync.setEnabled(False)
         self.sync_bulk_frame.hide()
 
